@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -16,10 +17,10 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import ollama
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-import ollama
 from faster_whisper import WhisperModel
 
 try:  # lets the background voice loader use Streamlit's cache without warnings
@@ -48,7 +49,7 @@ CONTEXT_SIZES = [4096, 8192, 16384, 32768]
 # Performance: leave some cores free so the computer stays responsive while a model runs
 CPU_CORES = max(2, os.cpu_count() or 4)
 DEFAULT_THREADS = max(1, CPU_CORES - 2)
-TTS_MAX_CHARS = 1000        # spoken replies are cut at a sentence end near this length
+TTS_MAX_CHARS = 10000        # spoken replies are cut at a sentence end near this length
 STREAM_UI_INTERVAL = 0.08   # seconds between on-screen updates while a reply streams
 
 # Saved chats live here (set LLM_SANDBOX_DATA to put them somewhere else)
@@ -57,141 +58,356 @@ CHAT_DIR = DATA_DIR / "chats"
 INDEX_FILE = DATA_DIR / "index.json"
 CHAT_ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 
+
+# --- SERVER CONNECTION ---
+class OllamaServerConnection:
+    """Manages connections to multiple Ollama servers."""
+
+    def __init__(self):
+        self._current_server = "http://127.0.0.1:11434"
+
+    @property
+    def current_url(self):
+        return st.session_state.get("server_url", self._current_server)
+
+    @property
+    def servers(self):
+        """Get all available servers including local and custom saved ones."""
+        if "saved_servers" not in st.session_state:
+            st.session_state.saved_servers = ["http://127.0.0.1:11434"]
+
+        # Discover other local Ollama instances on nearby ports
+        try:
+            for port_num in range(11430, 11450):
+                try:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(0.15)
+                    result = sock.connect_ex(("127.0.0.1", port_num))
+                    if result == 0:
+                        url = f"http://127.0.0.1:{port_num}"
+                        if url not in st.session_state.saved_servers:
+                            st.session_state.saved_servers.append(url)
+                    sock.close()
+                except (socket.error, socket.timeout):
+                    pass
+        except Exception:
+            pass
+
+        curr = self.current_url
+        if curr and curr not in st.session_state.saved_servers:
+            st.session_state.saved_servers.append(curr)
+
+        return list(st.session_state.saved_servers)
+
+    def set_server(self, url):
+        """Set current server URL and persist it in session state."""
+        if url and (url.startswith("http://") or url.startswith("https://")):
+            clean_url = url.rstrip("/")
+            self._current_server = clean_url
+            st.session_state.server_url = clean_url
+            if "saved_servers" not in st.session_state:
+                st.session_state.saved_servers = ["http://127.0.0.1:11434"]
+            if clean_url not in st.session_state.saved_servers:
+                st.session_state.saved_servers.append(clean_url)
+            return True
+        return False
+
+    def test_connection(self, url, timeout=2):
+        """Test if a server URL is reachable."""
+        if not url:
+            return False
+        try:
+            response = requests.get(f"{url.rstrip('/')}/api/tags", timeout=timeout)
+            return response.status_code == 200 or response.status_code == 404
+        except Exception:
+            return False
+
+
+ollama_server = OllamaServerConnection()
+
+
+def get_ollama_client(server_url=None):
+    """Get ollama client configured for the active server URL."""
+    target = (server_url or ollama_server.current_url).rstrip("/")
+    return ollama.Client(host=target)
+
+
+
 # --- STYLING ---
 st.markdown(
     """
     <style>
     :root {
-        --bg: #0b0b0b; --panel: #0e0e0e; --raised: #161616; --line: #1f1f1f; --line2: #2a2a2a;
+        --bg: #0b0b0b; --panel: #101010; --raised: #171717; --line: #1f1f1f; --line2: #2c2c2c;
         --text: #ededed; --muted: #8a8a8a; --faint: #6b6b6b; --accent: #a78bfa; --ok: #4ade80;
         --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Liberation Serif", "DejaVu Serif", serif;
         --mono: "JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
     }
 
-    /* Hide Streamlit chrome */
-    /* (the toolbar itself stays, because the button that re-opens the sidebar can live inside it) */
+    /* Hide default Streamlit chrome */
     #MainMenu, footer, [data-testid="stDecoration"], [data-testid="stStatusWidget"],
-    [data-testid="stToolbarActions"], [data-testid="stMainMenu"], .stAppDeployButton {display: none !important;}
-    [data-testid="stHeader"] {background: transparent;}
-
-    /* Always keep the "open sidebar" button visible and on top of the top bar */
-    [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] {
-        display: flex !important; visibility: visible !important; opacity: 1 !important;
-        position: fixed; top: 14px; left: 14px; z-index: 1000001;
-    }
-    [data-testid="stExpandSidebarButton"] button, [data-testid="stSidebarCollapsedControl"] button {color: #d4d4d4;}
-    /* When the sidebar is collapsed, the top bar spans the full width and leaves room for that button */
-    .stApp:has([data-testid="stSidebar"][aria-expanded="false"]) .topbar {left: 0; padding-left: 64px;}
-
-    /* When the sidebar closes, the chat stays centered and widens into the freed space (and eases back when it opens) */
-    .topbar, .st-key-center, [data-testid="stBottomBlockContainer"] {
-        transition: left 0.25s ease, padding 0.25s ease, max-width 0.25s ease;
-    }
-    .stApp:has([data-testid="stSidebar"][aria-expanded="false"]) .st-key-center,
-    .stApp:has([data-testid="stSidebar"][aria-expanded="false"]) [data-testid="stBottomBlockContainer"] {
-        max-width: 1080px;
-    }
+    [data-testid="stToolbarActions"], [data-testid="stMainMenu"], .stAppDeployButton,
+    [data-testid="stSidebarCollapseButton"], [data-testid="stSidebarHeader"],
+    [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] {display: none !important;}
+    [data-testid="stHeader"] {background: transparent; pointer-events: none;}
 
     /* Base */
     .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {background: var(--bg); color: var(--text);}
     [data-testid="stMainBlockContainer"], .block-container {
-        max-width: none; padding: 88px 280px 7rem 0;
+        max-width: none; padding: 84px 24px 7rem 24px;
     }
 
-    /* Left sidebar */
+    /* Slim Icon-Only Left Rail (68px) */
     [data-testid="stSidebar"] {
-        background: var(--panel); border-right: 1px solid var(--line);
-        min-width: 256px; max-width: 256px;
+        background: var(--panel) !important; border-right: 1px solid var(--line) !important;
+        min-width: 136px !important; max-width: 136px !important; width: 136px !important;
+        overflow: visible !important; z-index: 1000010 !important;
     }
-    [data-testid="stSidebarUserContent"] {padding: 1.4rem 0.8rem 120px;}
-    .brand {font-family: var(--serif); font-size: 1.45rem; color: var(--text); line-height: 1.1; padding: 0 0.5rem;}
-    .brand-sub {font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.14em; color: var(--faint); padding: 0.2rem 0.5rem 1.2rem;}
-    .side-label {
-        display: flex; justify-content: space-between; font-family: var(--mono);
-        font-size: 0.64rem; letter-spacing: 0.14em; color: var(--faint); padding: 0.4rem 0.5rem;
+    [data-testid="stSidebar"] > div:first-child,
+    [data-testid="stSidebarContent"],
+    [data-testid="stSidebarUserContent"] {
+        width: 68px !important; min-width: 68px !important; max-width: 68px !important;
+        overflow: visible !important;
     }
-    [data-testid="stSidebar"] .stButton > button {
-        width: 100%; justify-content: flex-start; text-align: left; height: auto;
-        background: transparent; border: 1px solid transparent; border-radius: 8px;
-        padding: 8px 12px; color: #d4d4d4; line-height: 1.4; position: relative;
+    [data-testid="stSidebarUserContent"] {
+        padding: 12px 0 76px 0 !important;
+        display: flex !important; flex-direction: column !important; align-items: center !important;
     }
-    [data-testid="stSidebar"] .stButton > button p {text-align: left; margin: 0; font-size: 0.92rem;}
-    [data-testid="stSidebar"] .stButton > button code {
-        background: transparent; color: var(--faint); padding: 0; font-family: var(--mono); font-size: 0.68rem;
+    [data-testid="stSidebarUserContent"] [data-testid="stVerticalBlock"] {
+        gap: 0.4rem !important; align-items: center !important; width: 68px !important;
     }
-    [data-testid="stSidebar"] .stButton > button:hover {background: #131313; border-color: var(--line);}
-    [data-testid="stSidebar"] .stButton > button[kind="primary"],
-    [data-testid="stSidebar"] .stButton > button[data-testid="stBaseButton-primary"] {
-        background: var(--raised); border-color: #232323; color: #fff;
+    [data-testid="stSidebarUserContent"] [data-testid="stElementContainer"] {
+        width: 44px !important; display: flex !important; justify-content: center !important; margin: 0 auto !important;
     }
-    [data-testid="stSidebar"] .stButton > button[kind="primary"] code,
-    [data-testid="stSidebar"] .stButton > button[data-testid="stBaseButton-primary"] code {color: var(--accent);}
-    [data-testid="stSidebar"] .stButton > button[kind="primary"]::after,
-    [data-testid="stSidebar"] .stButton > button[data-testid="stBaseButton-primary"]::after {
-        content: "●"; position: absolute; right: 12px; top: 50%; transform: translateY(-50%); font-size: 0.5rem; color: #ddd;
-    }
-    /* Manage models (install / delete) */
-    [data-testid="stSidebar"] [data-testid="stExpander"] {
-        border: 1px solid var(--line); border-radius: 8px; background: transparent; margin-top: 0.8rem;
-    }
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary {font-size: 0.85rem; color: #d4d4d4;}
-    [data-testid="stSidebar"] [data-testid="stForm"] {border: none; padding: 0;}
-    [data-testid="stSidebar"] [data-testid="stExpander"] .stButton > button,
-    [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stFormSubmitButton"] > button {
-        width: 100%; justify-content: center; text-align: center; background: transparent;
-        border: 1px solid var(--line2); border-radius: 8px; color: #d4d4d4; padding: 6px 12px;
-    }
-    [data-testid="stSidebar"] [data-testid="stExpander"] .stButton > button:hover,
-    [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stFormSubmitButton"] > button:hover {
-        background: #151515; border-color: #3a3a3a; color: #fff;
-    }
-    [data-testid="stSidebar"] input, [data-testid="stSidebar"] [data-baseweb="select"] > div {
-        background: #121212 !important; border-color: var(--line2) !important; color: var(--text) !important;
-    }
-    [class*="st-key-chatdel-"] button {
-        justify-content: center !important; padding: 4px 0 !important; color: var(--faint) !important; min-height: 0;
-    }
-    [class*="st-key-chatdel-"] button:hover {color: #f87171 !important;}
-    .st-key-stopapp button {
-        background: transparent !important; border: none !important; color: var(--muted) !important;
-        padding: 0 !important; margin-top: 6px; text-decoration: underline; font-size: 0.8rem; min-height: 0;
-    }
-    .st-key-stopapp button:hover {color: #f87171 !important;}
-    .manage-note {font-size: 0.74rem; color: var(--faint); line-height: 1.4;}
-    .manage-note a {color: var(--accent);}
-    .st-key-sidefoot {position: fixed; bottom: 18px; left: 0; width: 256px; padding: 0 22px;}
-    .running {font-size: 0.85rem; color: #d4d4d4;}
-    .running i {display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 8px;}
-    .running-sub {font-size: 0.78rem; color: var(--faint); margin-top: 4px; line-height: 1.4;}
 
-    /* Top bar */
+    /* Floating Open-Rail Button (shown when rail is closed) */
+    .st-key-rail_open_float {
+        position: fixed !important; top: 10px; left: 14px; z-index: 1000025 !important;
+        width: 40px !important; height: 40px !important;
+    }
+    .st-key-rail_open_float button {
+        width: 40px !important; height: 40px !important; min-height: 40px !important;
+        padding: 0 !important; border-radius: 10px !important;
+        background: transparent !important; background-color: transparent !important;
+        border: 1px solid transparent !important; box-shadow: none !important;
+        color: #d4d4d4 !important; font-size: 1.15rem !important;
+        display: flex !important; align-items: center !important; justify-content: center !important;
+    }
+    .st-key-rail_open_float button:hover {
+        background: #1b1b1f !important; border-color: var(--line2) !important; color: #fff !important;
+    }
+    .st-key-rail_open_float::after {
+        content: "Open taskbar"; position: absolute; left: 48px; top: 50%; transform: translateY(-50%);
+        background: #1c1c21; color: #f4f4f5; border: 1px solid #32323a;
+        padding: 5px 10px; border-radius: 8px; font-family: system-ui, -apple-system, sans-serif;
+        font-size: 0.76rem; font-weight: 500; white-space: nowrap;
+        opacity: 0; pointer-events: none; transition: opacity 0.14s ease;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
+    }
+    .st-key-rail_open_float:hover::after {opacity: 1;}
+
+    /* Force ALL Left-Rail Buttons & Popovers to be 100% Transparent Until Hover */
+    [data-testid="stSidebar"] .stButton,
+    [data-testid="stSidebar"] [data-testid="stPopover"] {
+        width: 44px !important; height: 44px !important; margin: 0 auto !important;
+        background: transparent !important;
+    }
+    [data-testid="stSidebar"] button,
+    [data-testid="stSidebar"] [data-testid="stPopover"] button,
+    [data-testid="stSidebar"] [data-testid="stPopover"] > div > button {
+        width: 44px !important; height: 44px !important; min-width: 44px !important; min-height: 44px !important;
+        padding: 0 !important; margin: 0 !important; border-radius: 12px !important;
+        background: transparent !important; background-color: transparent !important;
+        border: none !important; outline: none !important; box-shadow: none !important;
+        color: #d4d4d4 !important;
+        display: flex !important; align-items: center !important; justify-content: center !important;
+        transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    [data-testid="stSidebar"] button > div,
+    [data-testid="stSidebar"] [data-testid="stPopover"] button > div {
+        display: flex !important; align-items: center !important; justify-content: center !important;
+        width: 100% !important; height: 100% !important; margin: 0 !important; padding: 0 !important;
+        background: transparent !important; gap: 0 !important;
+    }
+    [data-testid="stSidebar"] button p,
+    [data-testid="stSidebar"] [data-testid="stPopover"] button p {
+        font-size: 1.2rem !important; margin: 0 !important; padding: 0 !important; line-height: 1 !important;
+        text-align: center !important;
+    }
+
+    /* Hover state: subtle pill background appears ONLY on hover */
+    [data-testid="stSidebar"] button:hover,
+    [data-testid="stSidebar"] button:focus-visible,
+    [data-testid="stSidebar"] [data-testid="stPopover"] button:hover,
+    [data-testid="stSidebar"] [data-testid="stPopover"] > div > button:hover {
+        background: #1d1d22 !important; background-color: #1d1d22 !important;
+        color: #ffffff !important; box-shadow: none !important;
+    }
+
+    /* Show Material Symbols cleanly in sidebar buttons & popovers */
+    [data-testid="stSidebar"] [data-testid="stIconMaterial"] {
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        font-size: 1.3rem !important;
+        width: auto !important;
+        height: auto !important;
+        opacity: 1 !important;
+        color: inherit !important;
+    }
+
+    /* Hide ONLY the trailing dropdown chevron on popovers & selectboxes */
+    [data-testid="stPopover"] button > div > [data-testid="stIconMaterial"]:last-child,
+    [data-testid="stPopover"] button > div > svg:last-child,
+    [data-baseweb="select"] svg,
+    [data-baseweb="select"] [data-testid="stIconMaterial"],
+    [data-baseweb="select"] [class*="indicator"] {
+        display: none !important;
+        width: 0 !important;
+        height: 0 !important;
+        opacity: 0 !important;
+    }
+
+    /* Active Voice Mode icon glow for Material Symbol */
+    .st-key-rail_voice_active button,
+    .st-key-rail_voice_active [data-testid="stIconMaterial"] {
+        color: var(--accent) !important;
+        filter: drop-shadow(0 0 8px rgba(167, 139, 250, 0.7));
+    }
+    [class*="st-key-rail_"]::after {
+        position: absolute; left: 54px; top: 50%; transform: translateY(-50%);
+        background: #1c1c21; color: #f4f4f5; border: 1px solid #32323a;
+        padding: 5px 10px; border-radius: 8px; font-family: system-ui, -apple-system, sans-serif;
+        font-size: 0.76rem; font-weight: 500; white-space: nowrap;
+        opacity: 0; pointer-events: none; transition: opacity 0.14s ease, transform 0.14s ease;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6); z-index: 1000050;
+    }
+    [class*="st-key-rail_"]:hover::after {
+        opacity: 1; transform: translateY(-50%) translateX(2px);
+    }
+    .st-key-rail_close::after { content: "Close taskbar"; }
+    .st-key-rail_new::after { content: "New chat"; }
+    .st-key-rail_server::after { content: "Server connection"; }
+    .st-key-rail_model::after { content: "Select model"; }
+    .st-key-rail_manage::after { content: "Install / delete models"; }
+    .st-key-rail_chats::after { content: "Saved chats"; }
+    .st-key-rail_voice::after, .st-key-rail_voice_active::after { content: "Toggle Voice Mode"; }
+    .st-key-rail_stop::after { content: "Stop app"; }
+
+    /* Bottom status dot & stop icon pinned on rail */
+    .st-key-railfoot {
+        position: fixed !important; bottom: 14px; left: 0; width: 68px !important;
+        display: flex !important; flex-direction: column !important; align-items: center !important; gap: 8px;
+        z-index: 1000015 !important;
+    }
+    .rail-dot {
+        width: 8px; height: 8px; border-radius: 50%; background: var(--ok);
+        box-shadow: 0 0 8px rgba(74, 222, 128, 0.5); margin: 0 auto;
+    }
+    .rail-dot.bad {background: #f87171; box-shadow: 0 0 8px rgba(248, 113, 113, 0.5);}
+
+    /* Top Bar */
     .topbar {
-        position: fixed; top: 0; left: 256px; right: 0; height: 64px; z-index: 50;
-        display: flex; align-items: center; justify-content: space-between; padding: 0 28px;
-        background: var(--bg); border-bottom: 1px solid var(--line);
-        font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.14em; color: var(--faint);
+        position: fixed; top: 0; left: 68px; right: 0; height: 60px; z-index: 50;
+        display: flex; align-items: center; justify-content: space-between; padding: 0 68px 0 28px;
+        background: rgba(11, 11, 11, 0.92); backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--line);
+        font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.1em; color: var(--muted);
+        transition: left 0.2s ease, padding-left 0.2s ease;
     }
-    .topbar b {color: var(--text); font-weight: 600;}
-    .topbar .status {letter-spacing: 0.02em; font-family: inherit; color: #cfcfcf; font-size: 0.78rem;}
-    .topbar .status i {display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; background: var(--ok);}
-    .topbar .status.bad i {background: #f87171;}
+    .topbar.rail-hidden {
+        left: 0 !important;
+        padding-left: 64px !important;
+    }
+    .topbar-left {display: flex; align-items: center; gap: 10px;}
+    .topbar-model {color: var(--text); font-weight: 600; font-size: 0.82rem; letter-spacing: 0.03em;}
+    .topbar-pill {
+        background: #17171a; border: 1px solid var(--line2); border-radius: 999px;
+        padding: 2px 10px; font-size: 0.65rem; color: var(--accent);
+    }
+    .topbar-status {font-size: 0.72rem; color: var(--faint); letter-spacing: 0.03em;}
 
-    /* Center column */
-    .st-key-center {max-width: 840px; margin: 0 auto; width: 100%;}
-    .page-title {font-family: var(--serif); font-size: 2.6rem; line-height: 1.1; color: var(--text);}
-    .page-sub {font-family: var(--serif); font-size: 1.05rem; color: var(--muted); margin: 0.5rem 0 1rem;}
-    .page-rule {border-bottom: 1px solid var(--line); margin-bottom: 1.5rem;}
-    .st-key-newchat {display: flex; justify-content: flex-end;}
-    .st-key-newchat button {
-        background: transparent; border: 1px solid var(--line2); border-radius: 8px; color: #d4d4d4; font-size: 0.85rem;
+    /* Top-Right Three-Dot (⋮) Menu Button (transparent until hover) */
+    .st-key-top_dots_menu {
+        position: fixed !important; top: 10px; right: 16px; z-index: 1000020 !important;
+        width: 40px !important; height: 40px !important;
     }
-    .st-key-newchat button:hover {background: #151515; border-color: #3a3a3a; color: #fff;}
+    .st-key-top_dots_menu button,
+    .st-key-top_dots_menu [data-testid="stPopover"] button,
+    .st-key-top_dots_menu [data-testid="stPopover"] > div > button {
+        width: 40px !important; height: 40px !important; min-width: 40px !important; min-height: 40px !important;
+        padding: 0 !important; border-radius: 10px !important;
+        background: transparent !important; background-color: transparent !important;
+        border: none !important; box-shadow: none !important; color: #d4d4d4 !important;
+        display: flex !important; align-items: center !important; justify-content: center !important;
+    }
+    .st-key-top_dots_menu button p {
+        font-size: 1.35rem !important; font-weight: 700 !important; margin: 0 !important; line-height: 1 !important;
+    }
+    .st-key-top_dots_menu button:hover,
+    .st-key-top_dots_menu [data-testid="stPopover"] button:hover {
+        background: #1d1d22 !important; background-color: #1d1d22 !important;
+        color: #fff !important;
+    }
+
+    /* Popover Panel Styling */
+    [data-testid="stPopoverBody"] {
+        background: #141417 !important; border: 1px solid #2b2b31 !important;
+        border-radius: 14px !important; min-width: 300px !important;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.7) !important;
+    }
+    [data-testid="stPopoverBody"] [data-baseweb="select"] > div,
+    [data-testid="stPopoverBody"] input,
+    [data-testid="stPopoverBody"] textarea {
+        background: #0e0e11 !important; border-color: var(--line2) !important; color: var(--text) !important;
+        border-radius: 8px !important; font-size: 0.84rem !important;
+    }
+    [data-testid="stPopoverBody"] .stButton > button,
+    [data-testid="stPopoverBody"] [data-testid="stFormSubmitButton"] > button {
+        width: 100%; border-radius: 8px; background: #1c1c21; border: 1px solid var(--line2);
+        color: #e4e4e7; font-size: 0.82rem;
+    }
+    [data-testid="stPopoverBody"] .stButton > button:hover,
+    [data-testid="stPopoverBody"] [data-testid="stFormSubmitButton"] > button:hover {
+        background: #25252c; border-color: #3f3f46; color: #fff;
+    }
+    .pop-title {
+        font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.12em;
+        color: var(--muted); text-transform: uppercase; margin-bottom: 6px;
+    }
+    .mi-row {
+        display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line);
+        font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.06em; color: var(--faint);
+    }
+    .mi-row b {color: var(--text); font-weight: 600; text-align: right; word-break: break-all;}
+    .manage-note {font-size: 0.74rem; color: var(--faint); line-height: 1.4; margin-top: 4px;}
+    .manage-note a {color: var(--accent);}
+
+    /* Center Chat Canvas */
+    .st-key-center {max-width: 820px; margin: 0 auto; width: 100%;}
+    .empty-hero {text-align: center; padding: 6rem 1rem 2rem 1rem;}
+    .empty-title {font-family: var(--serif); font-size: 2.2rem; color: var(--text); margin-bottom: 0.4rem;}
+    .empty-sub {font-size: 0.95rem; color: var(--muted);}
+
+    /* Voice Mode Card */
+    .voice-hub {
+        background: linear-gradient(145deg, #161322 0%, #101012 100%);
+        border: 1px solid #2e2647; border-radius: 16px; padding: 1.3rem 1.5rem;
+        margin-bottom: 1.4rem; text-align: center;
+    }
+    .voice-hub-title {font-family: var(--serif); font-size: 1.35rem; color: var(--text); margin-bottom: 0.2rem;}
+    .voice-hub-sub {font-size: 0.84rem; color: var(--muted); margin-bottom: 0.8rem;}
+    .voice-badge {
+        display: inline-block; font-family: var(--mono); font-size: 0.64rem; letter-spacing: 0.12em;
+        color: var(--accent); border: 1px solid rgba(167, 139, 250, 0.35);
+        padding: 3px 10px; border-radius: 999px; margin-bottom: 0.5rem;
+    }
 
     /* Messages */
     .lbl-you {text-align: right; font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em; color: var(--faint); margin-bottom: 2px;}
     .lbl-ai {font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.1em; color: var(--accent); margin: 0.6rem 0 2px;}
     [class*="st-key-ubub-"] {
-        background: var(--raised); border: 1px solid #262626; border-radius: 10px;
+        background: var(--raised); border: 1px solid #262626; border-radius: 14px;
         padding: 10px 16px; width: fit-content; max-width: 80%; margin-left: auto;
     }
     [class*="st-key-ubub-"] p {margin: 0; color: var(--text);}
@@ -201,46 +417,17 @@ st.markdown(
     [class*="st-key-arow-"] [data-testid="stMarkdownContainer"] li {
         font-family: var(--serif); font-size: 1.12rem; line-height: 1.65; color: var(--text);
     }
-    .empty {text-align: center; padding: 5rem 1rem; font-family: var(--serif); font-size: 1.2rem; color: var(--faint);}
 
-    /* Chat input */
+    /* Chat Input */
     [data-testid="stBottom"], [data-testid="stBottom"] > div {background: var(--bg);}
-    [data-testid="stBottom"] {padding-right: 280px; box-sizing: border-box;}
-    [data-testid="stBottomBlockContainer"] {max-width: 840px; margin: 0 auto; padding-bottom: 0.4rem;}
+    [data-testid="stBottomBlockContainer"] {max-width: 820px; margin: 0 auto; padding-bottom: 0.4rem;}
     [data-testid="stBottom"]::after {
-        content: "Enter to send · Shift + Enter for a new line · Responses are generated locally and can make mistakes.";
+        content: "Enter to send · Shift + Enter for a new line · Responses are generated locally.";
         display: block; text-align: center; font-size: 0.72rem; color: var(--faint); padding: 0 0 14px;
     }
-    [data-testid="stChatInput"] {background: #121212; border: 1px solid var(--line2); border-radius: 10px;}
+    [data-testid="stChatInput"] {background: #141416; border: 1px solid var(--line2); border-radius: 14px;}
     [data-testid="stChatInput"] textarea {color: var(--text);}
-    [data-testid="stChatInputSubmitButton"] {background: var(--text); color: var(--bg); border-radius: 6px;}
-
-    /* Right info panel */
-    .st-key-infopanel {
-        position: fixed; top: 64px; right: 0; bottom: 0; width: 280px; z-index: 1000; box-sizing: border-box;
-        padding: 22px 24px 56px; overflow-y: auto; background: var(--bg); border-left: 1px solid var(--line);
-    }
-    .st-key-infopanel [data-testid="stVerticalBlock"] {gap: 0.55rem;}
-    .st-key-infopanel [data-testid="stElementContainer"], .st-key-infopanel [data-testid="stMarkdownContainer"] {
-        width: 100%; max-width: 100%;
-    }
-    .st-key-infopanel textarea {min-height: 120px; resize: none;}
-    .mi-label {font-family: var(--mono); font-size: 0.64rem; letter-spacing: 0.14em; color: var(--faint); margin-bottom: 2px;}
-    .mi-label.sec {margin-top: 1.1rem;}
-    .mi-title {font-family: var(--serif); font-size: 1.5rem; color: var(--text); word-break: break-word;}
-    .mi-sub {font-family: var(--serif); color: var(--muted); margin: 4px 0 14px;}
-    .mi-row {
-        display: flex; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line);
-        font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.1em; color: var(--faint);
-    }
-    .mi-row b {color: var(--text); font-weight: 600; letter-spacing: 0.02em; text-align: right; word-break: break-all;}
-    .mi-note {border-left: 2px solid var(--line2); padding-left: 12px; color: var(--muted); font-size: 0.85rem; margin: 6px 0 0;}
-    .st-key-infopanel [data-baseweb="select"] > div, .st-key-infopanel textarea {
-        background: #121212 !important; border-color: var(--line2) !important; color: var(--text) !important;
-    }
-    .st-key-infopanel .stButton > button {
-        width: 100%; background: transparent; border: 1px solid var(--line2); border-radius: 8px; color: #d4d4d4;
-    }
+    [data-testid="stChatInputSubmitButton"] {background: var(--text); color: var(--bg); border-radius: 8px;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -256,51 +443,72 @@ def field(obj, name):
 
 
 def get_model_infos():
-    """Return a list of {name, params, quant, family} for installed Ollama models."""
+    """Return a list of {name, params, quant, family, size} for installed Ollama models."""
     infos = []
+    server_url = ollama_server.current_url
+
     try:
-        res = ollama.list()
-        items = field(res, "models")
-        if items is None and isinstance(res, list):
-            items = res
-        for m in items or []:
-            name = field(m, "model") or field(m, "name")
-            if not name:
-                continue
-            det = field(m, "details") or {}
-            infos.append({
-                "name": name,
-                "params": field(det, "parameter_size") or "",
-                "quant": field(det, "quantization_level") or "",
-                "family": field(det, "family") or "",
-                "size": field(m, "size") or 0,
-            })
-        if infos:
-            return infos
-    except Exception:
-        pass
-    try:
-        r = requests.get("http://127.0.0.1:11434/api/tags", timeout=3)
-        if r.status_code == 200:
-            for m in r.json().get("models", []):
+        response = requests.get(f"{server_url}/api/tags", timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            models = data.get("models", [])
+
+            local_info = []
+            try:
+                client = get_ollama_client(server_url)
+                res = client.list()
+                local_info = field(res, "models") or []
+            except Exception:
+                pass
+
+            for m in models:
                 name = m.get("model") or m.get("name")
-                det = m.get("details", {})
-                if name:
-                    infos.append({
-                        "name": name,
-                        "params": det.get("parameter_size", ""),
-                        "quant": det.get("quantization_level", ""),
-                        "family": det.get("family", ""),
-                        "size": m.get("size", 0),
-                    })
+                if not name:
+                    continue
+
+                det = dict(m.get("details", {}))
+                for l_item in local_info:
+                    if (field(l_item, "model") or field(l_item, "name")) == name:
+                        l_det = field(l_item, "details") or {}
+                        for k in ("parameter_size", "quantization_level", "family"):
+                            val = field(l_det, k)
+                            if val:
+                                det[k] = val
+                        break
+
+                infos.append({
+                    "name": name,
+                    "params": det.get("parameter_size", ""),
+                    "quant": det.get("quantization_level", ""),
+                    "family": det.get("family", ""),
+                    "size": m.get("size", 0),
+                })
     except Exception:
         pass
+
+    if not infos and server_url != "http://127.0.0.1:11434":
+        try:
+            response = requests.get("http://127.0.0.1:11434/api/tags", timeout=3)
+            if response.status_code == 200:
+                for m in response.json().get("models", []):
+                    name = m.get("model") or m.get("name")
+                    det = m.get("details", {})
+                    if name:
+                        infos.append({
+                            "name": name,
+                            "params": det.get("parameter_size", ""),
+                            "quant": det.get("quantization_level", ""),
+                            "family": det.get("family", ""),
+                            "size": m.get("size", 0),
+                        })
+        except Exception:
+            pass
+
     return infos
 
 
 @st.cache_resource
 def load_whisper():
-    # "base" is quick; use "small" for better accuracy, "tiny" for max speed
     return WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=max(1, CPU_CORES // 2))
 
 
@@ -401,8 +609,6 @@ def process_uploads(files, num_ctx):
     """Turn uploaded files into (attachments, images, extra_text, errors) for the model."""
     attachments, images, parts, errors = [], [], [], []
     text_files = [f for f in files if file_ext(f.name) not in IMAGE_EXTS]
-    # Roughly 2.5 characters per token, spread across the text-based files
-    # Keep attachments to ~60% of the window so there's room for the chat and the reply
     per_file = max(2000, int(num_ctx * 2.5 * 0.6) // max(1, len(text_files)))
     for f in files:
         raw = f.getvalue()
@@ -431,10 +637,11 @@ def process_uploads(files, num_ctx):
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def has_vision(model_name):
+def has_vision(model_name, server_url):
     """True or False if Ollama reports it, None if it can't tell."""
     try:
-        caps = field(ollama.show(model_name), "capabilities")
+        client = get_ollama_client(server_url)
+        caps = field(client.show(model_name), "capabilities")
         if caps:
             return "vision" in caps
     except Exception:
@@ -444,11 +651,10 @@ def has_vision(model_name):
 
 @st.cache_resource
 def load_tts():
-    # Imported here so the app still runs if Kokoro isn't installed
     import torch
     from kokoro import KPipeline
-    torch.set_num_threads(max(1, CPU_CORES // 2))  # leave cores for the language model and the system
-    return KPipeline(lang_code="a")  # "a" = American English; use "b" for British voices
+    torch.set_num_threads(max(1, CPU_CORES // 2))
+    return KPipeline(lang_code="a")
 
 
 def clean_for_speech(text):
@@ -467,7 +673,6 @@ def synthesize(text, voice):
     if not text:
         return None
     if len(text) > TTS_MAX_CHARS:
-        # Speaking a very long reply keeps the CPU pegged, so read the opening and stop at a sentence end
         cut = text[:TTS_MAX_CHARS]
         end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
         text = cut[: end + 1] if end > 200 else cut
@@ -486,16 +691,10 @@ def synthesize(text, voice):
 
 
 # --- AUDIO PLAYER START ---
-# One shared player lives on the page itself, not inside a Streamlit element, and all of its code runs in the
-# page (not in the short-lived frame Streamlit builds for each call), so it keeps working after Streamlit
-# rebuilds or removes that frame. Each clip carries a unique token and plays at most once, so redrawing the
-# page for the next prompt can never start an old reply again. While audio plays, a "Stop voice" button
-# floats near the bottom right.
 PLAYER_JS = """<script>
 (function () {
   var token = "__TOKEN__", src = "data:audio/wav;base64,__B64__";
 
-  // Runs inside the page via a <script> element, so its handlers outlive this frame.
   function install() {
     var a = document.createElement("audio");
     a.id = "sandbox-audio";
@@ -504,7 +703,7 @@ PLAYER_JS = """<script>
     btn.id = "sandbox-stop";
     btn.type = "button";
     btn.textContent = "⏹  Stop voice";
-    btn.style.cssText = "display:none;position:fixed;right:304px;bottom:108px;z-index:1000002;" +
+    btn.style.cssText = "display:none;position:fixed;right:24px;bottom:100px;z-index:1000002;" +
       "padding:9px 16px;border-radius:999px;border:1px solid #a78bfa;background:#161616;color:#ededed;" +
       "font:600 13px system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.55);";
     document.body.appendChild(btn);
@@ -515,7 +714,7 @@ PLAYER_JS = """<script>
     btn.addEventListener("click", function () { a.pause(); a.currentTime = 0; hide(); });
     window.__sbPlay = function (t, s) {
       var seen = window.__sbSeen || (window.__sbSeen = {});
-      if (seen[t]) { return; }   // already played: a redraw must never replay it, however late it arrives
+      if (seen[t]) { return; }
       seen[t] = 1;
       a.src = s;
       var started = a.play();
@@ -533,13 +732,13 @@ PLAYER_JS = """<script>
     }
     if (W.__sbPlay) { W.__sbPlay(token, src); return; }
   }
-  new Audio(src).play().catch(function () {});   // page not reachable: just play it here
+  new Audio(src).play().catch(function () {});
 })();
 </script>"""
 
 
 def play_hidden(wav_bytes):
-    """Play audio through the shared player (no visible player; a Stop button shows while it plays)."""
+    """Play audio through the shared player."""
     b64 = base64.b64encode(wav_bytes).decode()
     html = PLAYER_JS.replace("__TOKEN__", uuid.uuid4().hex).replace("__B64__", b64)
     components.html(html, height=0)
@@ -548,16 +747,16 @@ def play_hidden(wav_bytes):
 
 # --- VOICE PRELOAD START ---
 def _warm_up_voice(state):
-    """Load speech-to-text and text-to-speech ahead of time, then run each once so the first real use is fast."""
+    """Load speech-to-text and text-to-speech ahead of time."""
     try:
         model = load_whisper()
-        list(model.transcribe(np.zeros(16000, dtype=np.float32))[0])  # one second of silence
+        list(model.transcribe(np.zeros(16000, dtype=np.float32))[0])
         state["stt"] = True
     except Exception as e:
         state["stt_error"] = str(e)
     try:
         pipeline = load_tts()
-        for voice in TTS_VOICES:  # fetch and keep every voice ready, so switching voices is instant too
+        for voice in TTS_VOICES:
             try:
                 pipeline.load_voice(voice)
             except Exception:
@@ -572,8 +771,6 @@ def _warm_up_voice(state):
 
 @st.cache_resource
 def start_voice_preload():
-    """Start loading the voice models in the background, once per app launch.
-    Set LLM_SANDBOX_PRELOAD=0 to skip this (saves about 1 GB of RAM until voice is first used)."""
     state = {"done": False}
     if os.environ.get("LLM_SANDBOX_PRELOAD", "1") == "0":
         state["done"] = True
@@ -619,19 +816,14 @@ def render_assistant(i, text, model):
         st.markdown(text)
 
 
-def select_model(name):
-    st.session_state.selected_model = name
-
-
 def normalize_model_name(name):
-    """Ollama lists untagged models as ':latest', so match that."""
     name = name.strip()
     return name if ":" in name else f"{name}:latest"
 
 
 def pull_model(name, bar, status):
-    """Download a model from Ollama, updating a progress bar as it goes."""
-    for p in ollama.pull(name, stream=True):
+    client = get_ollama_client()
+    for p in client.pull(name, stream=True):
         text = field(p, "status") or ""
         total = field(p, "total")
         done = field(p, "completed")
@@ -642,22 +834,21 @@ def pull_model(name, bar, status):
 
 
 def delete_model(name):
-    """Runs as a button callback, so it can also reset the confirm checkbox."""
     try:
-        ollama.delete(name)
+        client = get_ollama_client()
+        client.delete(name)
         st.session_state.flash = f"Deleted {name}"
     except Exception as e:
         st.session_state.flash = f"Couldn't delete {name}: {e}"
     st.session_state.delete_confirm = False
 
 
-# --- PERFORMANCE HELPERS START ---
+# --- PERFORMANCE HELPERS ---
 def unload_other_models(active_name):
-    """Keep only the active model in memory.
-    Returns (names unloaded, whether the active model was already loaded)."""
     unloaded, was_loaded = [], False
     try:
-        for m in field(ollama.ps(), "models") or []:
+        client = get_ollama_client()
+        for m in field(client.ps(), "models") or []:
             name = field(m, "model") or field(m, "name")
             if not name:
                 continue
@@ -665,7 +856,7 @@ def unload_other_models(active_name):
                 was_loaded = True
             else:
                 try:
-                    ollama.generate(model=name, prompt="", keep_alive=0)
+                    client.generate(model=name, prompt="", keep_alive=0)
                     unloaded.append(name)
                 except Exception:
                     pass
@@ -686,22 +877,19 @@ def free_ram_gb():
 
 
 def ram_warning(model_name, size_bytes):
-    """A heads-up if the model probably won't fit in the RAM that's free right now."""
-    if not size_bytes:
+    if not size_bytes or ollama_server.current_url != "http://127.0.0.1:11434":
         return None
     free = free_ram_gb()
     need = size_bytes / 1e9 * 1.2 + 0.5
     if free is not None and free < need:
         return (
             f"Only {free:.1f} GB of RAM is free and {model_name} needs roughly {need:.1f} GB. "
-            "Your computer may slow down or freeze while it loads. Close other apps or pick a smaller model."
+            "Your computer may slow down or freeze while it loads."
         )
     return None
 
 
 def build_history(messages, vision_ok, num_ctx):
-    """Chat history for the model: newest messages that fit the window, and photos only from the latest
-    message that has them. Returns (history, number of older messages left out)."""
     last_img = max((i for i, m in enumerate(messages) if m.get("images")), default=-1)
     entries = []
     for i, m in enumerate(messages):
@@ -709,7 +897,7 @@ def build_history(messages, vision_ok, num_ctx):
         if vision_ok and i == last_img:
             e["images"] = m["images"]
         entries.append(e)
-    budget = int(num_ctx * 2.5 * 0.65)  # leave room for the system prompt and the reply
+    budget = int(num_ctx * 2.5 * 0.65)
     kept, used = [], 0
     for e in reversed(entries):
         size = len(e["content"])
@@ -721,12 +909,10 @@ def build_history(messages, vision_ok, num_ctx):
     while len(kept) > 1 and kept[0]["role"] != "user":
         kept.pop(0)
     return kept, len(entries) - len(kept)
-# --- PERFORMANCE HELPERS END ---
 
 
-# --- SAVED CHATS (HISTORY START) ---
+# --- SAVED CHATS ---
 def _write_json(path, data):
-    """Write atomically and keep the files private to your user."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(DATA_DIR, 0o700)
@@ -799,7 +985,6 @@ def make_title(messages):
 
 
 def save_chat():
-    """Save the current conversation to disk, if saving is switched on."""
     if not st.session_state.get("save_history", True) or not st.session_state.messages:
         return
     try:
@@ -845,7 +1030,7 @@ def open_chat(cid):
         st.session_state.chat_id = cid
         st.session_state.last_wav = None
         if data.get("model"):
-            st.session_state.selected_model = data["model"]  # falls back to the first model if it's gone
+            st.session_state.selected_model = data["model"]
     except Exception as e:
         st.session_state.flash = f"Couldn't open that chat: {e}"
 
@@ -864,10 +1049,6 @@ def delete_chat(cid):
         new_chat()
 
 
-def md_escape(text):
-    return re.sub(r"([\\`*_{}\[\]<>#|~$])", r"\\\1", text)
-
-
 def format_when(iso):
     try:
         return datetime.fromisoformat(iso).strftime("%b %d, %H:%M")
@@ -875,37 +1056,18 @@ def format_when(iso):
         return ""
 
 
-def render_chat_list(slot, tag):
-    """Fill the sidebar's chat list. `tag` keeps widget keys unique if it's drawn twice in one run."""
-    index = load_index()
-    items = sorted(index.items(), key=lambda kv: kv[1].get("updated", ""), reverse=True)[:25]
-    with slot.container():
-        st.markdown(
-            f'<div class="side-label"><span>CHATS</span><span>{len(index):02d}</span></div>',
-            unsafe_allow_html=True,
-        )
-        if not items:
-            st.caption("Your saved chats will show up here.")
-        for cid, meta in items:
-            c1, c2 = st.columns([6, 1], vertical_alignment="center")
-            with c1:
-                st.button(
-                    f"{md_escape(meta.get('title', 'Untitled'))}  \n`{format_when(meta.get('updated', ''))}`",
-                    key=f"chat-{cid}-{tag}",
-                    type="primary" if cid == st.session_state.chat_id else "secondary",
-                    on_click=open_chat,
-                    args=(cid,),
-                    use_container_width=True,
-                )
-            with c2:
-                st.button("✕", key=f"chatdel-{cid}-{tag}", on_click=delete_chat, args=(cid,), help="Delete this chat")
-# --- SAVED CHATS (HISTORY END) ---
+def toggle_voice_mode():
+    st.session_state.voice_mode = not st.session_state.voice_mode
 
 
-# Start loading the voice models in the background so the first spoken reply isn't slow
+# Start loading the voice models in the background
 start_voice_preload()
 
 # --- SESSION STATE ---
+if "server_url" not in st.session_state:
+    st.session_state.server_url = "http://127.0.0.1:11434"
+# Always keep the selectbox state aligned with server_url BEFORE the widget renders
+st.session_state.rail_server_select = st.session_state.server_url
 if "chat_id" not in st.session_state:
     st.session_state.chat_id = None
 if "messages" not in st.session_state:
@@ -914,8 +1076,12 @@ if "selected_model" not in st.session_state:
     st.session_state.selected_model = None
 if "last_audio_id" not in st.session_state:
     st.session_state.last_audio_id = None
+if "last_voice_mode_id" not in st.session_state:
+    st.session_state.last_voice_mode_id = None
 if "last_wav" not in st.session_state:
     st.session_state.last_wav = None
+if "voice_mode" not in st.session_state:
+    st.session_state.voice_mode = False
 
 infos = get_model_infos()
 names = [m["name"] for m in infos]
@@ -923,184 +1089,330 @@ if names and st.session_state.selected_model not in names:
     st.session_state.selected_model = names[0]
 active = st.session_state.selected_model or "llama3"
 active_info = next((m for m in infos if m["name"] == active), {})
+info_map = {m["name"]: m for m in infos}
 
-# --- LEFT SIDEBAR: BRAND + MODEL LIST ---
 flash = st.session_state.pop("flash", None)
 if flash:
     st.toast(flash)
 
+# --- LEFT SLIM ICON RAIL ---
+if "rail_open" not in st.session_state:
+    st.session_state.rail_open = True
+
+
+def toggle_rail():
+    st.session_state.rail_open = not st.session_state.rail_open
+
+
+# Hide sidebar via CSS when collapsed so our custom top-left button opens it back up cleanly
+if not st.session_state.rail_open:
+    st.markdown(
+        "<style>[data-testid='stSidebar'] {display: none !important;}</style>",
+        unsafe_allow_html=True,
+    )
+    with st.container(key="rail_open_float"):
+        st.button("☰", key="btn_rail_open", on_click=toggle_rail)
+
+# --- LEFT SLIM ICON RAIL ---
 with st.sidebar:
-    st.markdown(
-        '<div class="brand">Local Sandbox</div><div class="brand-sub">LOCAL INFERENCE</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        f'<div class="side-label"><span>MODELS</span><span>{len(infos):02d}</span></div>',
-        unsafe_allow_html=True,
-    )
-    if not infos:
-        st.error("Could not find Ollama.")
-    for m in infos:
-        meta = " · ".join(x for x in [m["params"], m["quant"]] if x) or "local model"
-        st.button(
-            f"{m['name']}  \n`{meta}`",
-            key=f"model-{m['name']}",
-            type="primary" if m["name"] == active else "secondary",
-            on_click=select_model,
-            args=(m["name"],),
-            use_container_width=True,
-        )
-    with st.expander("➕ Manage models"):
-        st.markdown('<div class="side-label" style="padding:0 0 0.2rem">INSTALL</div>', unsafe_allow_html=True)
-        with st.form("pull_form", clear_on_submit=True):
-            new_model = st.text_input(
-                "Model name", placeholder="e.g. llama3.2:3b", label_visibility="collapsed"
+    # 0. Upper-left Close Taskbar Button
+    with st.container(key="rail_close"):
+        st.button("", icon=":material/close:", key="btn_rail_close", on_click=toggle_rail)
+
+    # 1. New Chat
+    with st.container(key="rail_new"):
+        st.button("", icon=":material/edit_square:", key="btn_rail_new", on_click=new_chat)
+
+    # 2. Server Connection Dropdown Popover
+    with st.container(key="rail_server"):
+        with st.popover("", icon=":material/dns:"):
+            st.markdown('<div class="pop-title">Ollama Server</div>', unsafe_allow_html=True)
+            available_servers = ollama_server.servers
+
+            if st.session_state.rail_server_select not in available_servers:
+                st.session_state.rail_server_select = ollama_server.current_url
+
+            def fmt_server(url):
+                if url == "http://127.0.0.1:11434":
+                    return "Local · 127.0.0.1:11434"
+                short = url.replace("http://", "").replace("https://", "")
+                ok = ollama_server.test_connection(url, timeout=1)
+                return f"Remote · {short}" if ok else f"Offline · {short}"
+
+            def on_server_dropdown_change():
+                picked = st.session_state.rail_server_select
+                if picked and picked != ollama_server.current_url:
+                    ollama_server.set_server(picked)
+                    st.session_state.flash = f"Switched to {picked}"
+
+            st.selectbox(
+                "Active Server",
+                options=available_servers,
+                format_func=fmt_server,
+                key="rail_server_select",
+                on_change=on_server_dropdown_change,
             )
-            pull_clicked = st.form_submit_button("Install model")
-        st.markdown(
-            '<div class="manage-note">Browse names at '
-            '<a href="https://ollama.com/library" target="_blank">ollama.com/library</a>. '
-            "Downloads can be several GB, so keep this tab open until it finishes.</div>",
-            unsafe_allow_html=True,
-        )
-        pulled = None
-        if pull_clicked and new_model.strip():
-            target = normalize_model_name(new_model)
-            bar = st.progress(0.0, text=f"Starting {target}...")
-            status = st.empty()
-            try:
-                pull_model(target, bar, status)
-                pulled = target
-            except Exception as e:
-                bar.empty()
-                st.error(f"Couldn't install {target}: {e}")
-        if pulled:
-            st.session_state.selected_model = pulled
-            st.session_state.flash = f"Installed {pulled}"
-            st.rerun()
 
-        st.markdown(
-            '<div class="side-label" style="padding:0.8rem 0 0.2rem">DELETE</div>', unsafe_allow_html=True
-        )
-        if names:
-            to_delete = st.selectbox(
-                "Model to delete", options=names, label_visibility="collapsed", key="delete_choice"
+            with st.form("server_form", clear_on_submit=True):
+                new_server_url = st.text_input(
+                    "Custom URL",
+                    placeholder="http://192.168.1.100:11434",
+                )
+                submit_srv = st.form_submit_button("Connect Custom Server", icon=":material/lan:")
+            if submit_srv:
+                url = new_server_url.strip()
+                if url and ollama_server.set_server(url):
+                    ok = ollama_server.test_connection(url)
+                    st.session_state.flash = (
+                        f"Connected to {ollama_server.current_url}"
+                        if ok
+                        else f"Set to {ollama_server.current_url} (unreachable)"
+                    )
+                    st.rerun()
+                else:
+                    st.error("Use http:// or https://")
+
+    # 3. Model Selection Dropdown Popover
+    with st.container(key="rail_model"):
+        with st.popover("", icon=":material/memory:"):
+            st.markdown(f'<div class="pop-title">Select Model ({len(infos):02d})</div>', unsafe_allow_html=True)
+            if names:
+                def fmt_model(m_name):
+                    meta = info_map.get(m_name, {})
+                    tag = " · ".join(x for x in [meta.get("params"), meta.get("quant")] if x)
+                    return f"{m_name} ({tag})" if tag else m_name
+
+                picked_model = st.selectbox(
+                    "Installed Models",
+                    options=names,
+                    index=names.index(active),
+                    format_func=fmt_model,
+                    key="rail_model_select",
+                    label_visibility="collapsed",
+                )
+                if picked_model != st.session_state.selected_model:
+                    st.session_state.selected_model = picked_model
+                    st.rerun()
+            else:
+                st.error(f"No models found at {ollama_server.current_url}")
+                st.caption("Start Ollama (`ollama serve`) or check your server URL.")
+
+    # 4. Manage Models Popover
+    with st.container(key="rail_manage"):
+        with st.popover("", icon=":material/tune:"):
+            st.markdown('<div class="pop-title">Install Model</div>', unsafe_allow_html=True)
+            with st.form("pull_form", clear_on_submit=True):
+                new_model = st.text_input(
+                    "Model name", placeholder="e.g. llama3.2:3b", label_visibility="collapsed"
+                )
+                pull_clicked = st.form_submit_button("Pull Model", icon=":material/download:")
+            st.markdown(
+                '<div class="manage-note">Browse <a href="https://ollama.com/library" target="_blank">ollama.com/library</a></div>',
+                unsafe_allow_html=True,
             )
-            confirm = st.checkbox(f"Yes, delete {to_delete}", key="delete_confirm")
-            st.button(
-                "Delete model",
-                disabled=not confirm,
-                on_click=delete_model,
-                args=(to_delete,),
-                key="delete_button",
-            )
-        else:
-            st.caption("No models installed.")
+            pulled = None
+            if pull_clicked and new_model.strip():
+                target = normalize_model_name(new_model)
+                bar = st.progress(0.0, text=f"Starting {target}...")
+                status = st.empty()
+                try:
+                    pull_model(target, bar, status)
+                    pulled = target
+                except Exception as e:
+                    bar.empty()
+                    st.error(f"Failed: {e}")
+            if pulled:
+                st.session_state.selected_model = pulled
+                st.session_state.flash = f"Installed {pulled}"
+                st.rerun()
 
-    chat_slot = st.empty()  # the saved-chat list is drawn here (see render_chat_list)
+            st.divider()
+            st.markdown('<div class="pop-title">Delete Model</div>', unsafe_allow_html=True)
+            if names:
+                to_delete = st.selectbox(
+                    "Model to delete", options=names, label_visibility="collapsed", key="delete_choice"
+                )
+                confirm = st.checkbox(f"Confirm delete {to_delete}", key="delete_confirm")
+                st.button(
+                    "Delete Model",
+                    icon=":material/delete:",
+                    disabled=not confirm,
+                    on_click=delete_model,
+                    args=(to_delete,),
+                    key="delete_button",
+                )
+            else:
+                st.caption("No models installed.")
 
-    with st.container(key="sidefoot"):
-        st.markdown(
-            '<div class="running"><i></i>Running locally</div>'
-            '<div class="running-sub">Prompts and recordings stay on this computer.</div>',
-            unsafe_allow_html=True,
-        )
-        if st.button("Stop app", key="stopapp", help="Shuts down the sandbox. Open it again from your app menu."):
-            os.kill(os.getpid(), signal.SIGTERM)
+    # 5. Saved Chats Dropdown Popover
+    with st.container(key="rail_chats"):
+        with st.popover("", icon=":material/forum:"):
+            index = load_index()
+            items = sorted(index.items(), key=lambda kv: kv[1].get("updated", ""), reverse=True)[:50]
+            st.markdown(f'<div class="pop-title">Saved Chats ({len(index):02d})</div>', unsafe_allow_html=True)
+            if not items:
+                st.caption("Your saved conversations will appear here.")
+            else:
+                chat_ids = [None] + [cid for cid, _ in items]
+                meta_map = {cid: meta for cid, meta in items}
+                current_idx = (
+                    chat_ids.index(st.session_state.chat_id)
+                    if st.session_state.chat_id in chat_ids
+                    else 0
+                )
 
-# --- TOP BAR ---
-status_class = "" if infos else "bad"
-status_text = "Model ready" if infos else "Ollama not found"
+                def fmt_chat(cid):
+                    if cid is None:
+                        return "+ New / Current Session"
+                    m = meta_map[cid]
+                    when = format_when(m.get("updated", ""))
+                    title = m.get("title", "Untitled")
+                    return f"{title} ({when})" if when else title
+
+                picked_chat = st.selectbox(
+                    "Select conversation",
+                    options=chat_ids,
+                    index=current_idx,
+                    format_func=fmt_chat,
+                    key="rail_chat_drop",
+                    label_visibility="collapsed",
+                )
+                if picked_chat != st.session_state.chat_id:
+                    if picked_chat is None:
+                        new_chat()
+                    else:
+                        open_chat(picked_chat)
+                    st.rerun()
+
+                if picked_chat is not None:
+                    st.button(
+                        "Delete Selected Chat",
+                        icon=":material/delete:",
+                        key="rail_chat_del",
+                        on_click=delete_chat,
+                        args=(picked_chat,),
+                    )
+
+    # 6. Voice Mode Toggle Icon
+    voice_key = "rail_voice_active" if st.session_state.voice_mode else "rail_voice"
+    with st.container(key=voice_key):
+        st.button("", icon=":material/mic:", key="btn_rail_voice", on_click=toggle_voice_mode)
+
+    # Bottom Status Dot & Stop App Icon
+    with st.container(key="railfoot"):
+        dot_cls = "rail-dot" if infos else "rail-dot bad"
+        st.markdown(f'<div class="{dot_cls}" title="Ollama status"></div>', unsafe_allow_html=True)
+        with st.container(key="rail_stop"):
+            if st.button("", icon=":material/power_settings_new:", key="stopapp"):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
+# --- TOP BAR + TOP-RIGHT THREE-DOT (⋮) DROPDOWN MENU ---
+voice_mode = st.session_state.voice_mode
+mode_pill = '<span class="topbar-pill">🎙️ VOICE MODE</span>' if voice_mode else ""
+srv_short = ollama_server.current_url.replace("http://", "").replace("https://", "")
+status_lbl = f"● {srv_short}" if infos else "○ offline"
+topbar_cls = "topbar" if st.session_state.rail_open else "topbar rail-hidden"
+
 st.markdown(
-    f'<div class="topbar"><div>SANDBOX &nbsp;/&nbsp; <b>CHAT</b></div>'
-    f'<div class="status {status_class}"><i></i>{status_text}</div></div>',
+    f'<div class="{topbar_cls}">'
+    f'<div class="topbar-left"><span class="topbar-model">{esc(active)}</span>{mode_pill}</div>'
+    f'<div class="topbar-status">{esc(status_lbl)}</div>'
+    f'</div>',
     unsafe_allow_html=True,
 )
 
-# --- RIGHT INFO PANEL ---
-with st.container(key="infopanel"):
-    rows = [("MODEL", active)]
-    if active_info.get("params"):
-        rows.append(("PARAMETERS", active_info["params"]))
-    if active_info.get("quant"):
-        rows.append(("FORMAT", active_info["quant"]))
-    if active_info.get("family"):
-        rows.append(("FAMILY", active_info["family"]))
-    vision = has_vision(active)
-    if vision is not None:
-        rows.append(("IMAGES", "supported" if vision else "not supported"))
-    rows_html = "".join(f'<div class="mi-row"><span>{esc(k)}</span><b>{esc(v)}</b></div>' for k, v in rows)
-    st.markdown(
-        '<div class="mi-label">MODEL INFO</div>'
-        f'<div class="mi-title">{esc(active.split(":")[0])}</div>'
-        '<div class="mi-sub">Chat and code generation.</div>'
-        f"{rows_html}",
-        unsafe_allow_html=True,
-    )
+# Pinned Top-Right Three-Dot Dropdown
+with st.container(key="top_dots_menu"):
+    with st.popover("⋮"):
+        st.markdown('<div class="pop-title">Voice & Mode</div>', unsafe_allow_html=True)
+        st.toggle(
+            "🎙️ Hands-Free Voice Mode",
+            key="voice_mode",
+        )
+        tts_enabled = st.toggle("🔊 Speak replies aloud", value=True, key="tts_toggle")
+        tts_voice = st.selectbox("Voice profile", options=TTS_VOICES, index=0)
+        if st.button("🔁 Replay last reply", disabled=not st.session_state.last_wav):
+            play_hidden(st.session_state.last_wav)
 
-    st.markdown('<div class="mi-label sec">VOICE</div>', unsafe_allow_html=True)
-    tts_enabled = st.toggle("Speak replies", value=True)
-    tts_voice = st.selectbox("Voice", options=TTS_VOICES, index=0, label_visibility="collapsed")
-    if st.button("🔊 Replay last reply", disabled=not st.session_state.last_wav):
-        play_hidden(st.session_state.last_wav)
-
-    st.markdown('<div class="mi-label sec">CONTEXT WINDOW</div>', unsafe_allow_html=True)
-    num_ctx = st.selectbox(
-        "Context window",
-        options=CONTEXT_SIZES,
-        index=1,
-        format_func=lambda n: f"{n:,} tokens",
-        label_visibility="collapsed",
-        help="How much text the model can see at once. Larger values fit bigger attached files but use more memory.",
-    )
-
-    st.markdown('<div class="mi-label sec">CPU THREADS</div>', unsafe_allow_html=True)
-    num_threads = st.slider(
-        "CPU threads",
-        1,
-        CPU_CORES,
-        DEFAULT_THREADS,
-        label_visibility="collapsed",
-        help="How many CPU cores the model may use. Leaving a couple free keeps the rest of your computer responsive.",
-    )
-
-    st.markdown('<div class="mi-label sec">HISTORY</div>', unsafe_allow_html=True)
-    st.toggle(
-        "Save chats on this computer",
-        value=True,
-        key="save_history",
-        help=f"Chats are stored in {DATA_DIR}. Turn this off to stop saving new messages.",
-    )
-
-    st.markdown('<div class="mi-label sec">SYSTEM PROMPT</div>', unsafe_allow_html=True)
-    system_prompt = st.text_area(
-        "System prompt",
-        value="You are a helpful AI assistant running in a local sandbox.",
-        height=120,
-        label_visibility="collapsed",
-    )
-    st.markdown(
-        '<div class="mi-note">Generated code blocks have a copy button.</div>',
-        unsafe_allow_html=True,
-    )
-
-# --- CENTER: HEADER + HISTORY ---
-center = st.container(key="center")
-with center:
-    head_l, head_r = st.columns([5, 1.3], vertical_alignment="bottom")
-    with head_l:
+        st.divider()
+        st.markdown('<div class="pop-title">Model Specs</div>', unsafe_allow_html=True)
+        vision = has_vision(active, ollama_server.current_url)
+        spec_rows = [
+            ("MODEL", active),
+            ("SERVER", srv_short),
+            ("PARAMS", active_info.get("params") or "—"),
+            ("FORMAT", active_info.get("quant") or "—"),
+            ("IMAGES", "supported" if vision else ("not supported" if vision is False else "unknown")),
+        ]
         st.markdown(
-            f'<div class="page-title">Chat</div>'
-            f'<div class="page-sub">Chat and generate code with {esc(active)}.</div>',
+            "".join(f'<div class="mi-row"><span>{esc(k)}</span><b>{esc(v)}</b></div>' for k, v in spec_rows),
             unsafe_allow_html=True,
         )
-    with head_r:
-        with st.container(key="newchat"):
-            st.button("↻ New chat", on_click=new_chat)
-    st.markdown('<div class="page-rule"></div>', unsafe_allow_html=True)
 
-    if not st.session_state.messages:
-        st.markdown('<div class="empty">Ask anything.</div>', unsafe_allow_html=True)
+        st.divider()
+        st.markdown('<div class="pop-title">Runtime & Context</div>', unsafe_allow_html=True)
+        num_ctx = st.selectbox(
+            "Context window",
+            options=CONTEXT_SIZES,
+            index=1,
+            format_func=lambda n: f"{n:,} tokens",
+        )
+        num_threads = st.selectbox(
+            "CPU threads",
+            options=list(range(1, CPU_CORES + 1)),
+            index=DEFAULT_THREADS - 1,
+            format_func=lambda t: f"{t} / {CPU_CORES} cores",
+        )
+
+        st.divider()
+        st.markdown('<div class="pop-title">Prompt & History</div>', unsafe_allow_html=True)
+        st.toggle(
+            "💾 Save chats on this computer",
+            value=True,
+            key="save_history",
+            help=f"Stored in {DATA_DIR}",
+        )
+        system_prompt = st.text_area(
+            "System prompt",
+            value="You are a helpful AI assistant running in a local sandbox.",
+            height=110,
+        )
+
+
+# --- CENTER: VOICE HUB + CHAT HISTORY ---
+center = st.container(key="center")
+with center:
+    voice_prompt = None
+    if st.session_state.voice_mode:
+        st.markdown(
+            '<div class="voice-hub">'
+            '<div class="voice-badge">● HANDS-FREE VOICE ACTIVE</div>'
+            '<div class="voice-hub-title">Tap the microphone to speak</div>'
+            f'<div class="voice-hub-sub">Speaking with <b>{esc(active)}</b> ({esc(tts_voice)}). Responses play back automatically.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        vm_rec = st.audio_input("Record voice prompt", label_visibility="collapsed", key="voice_mode_mic")
+        if vm_rec is not None:
+            vm_id = hash(vm_rec.getvalue())
+            if vm_id != st.session_state.last_voice_mode_id:
+                st.session_state.last_voice_mode_id = vm_id
+                with st.spinner("Listening & transcribing..."):
+                    spoken = transcribe(vm_rec)
+                if spoken:
+                    voice_prompt = spoken
+                else:
+                    st.warning("Couldn't catch that—try speaking a bit closer to the mic.")
+
+    if not st.session_state.messages and not st.session_state.voice_mode:
+        st.markdown(
+            f'<div class="empty-hero">'
+            f'<div class="empty-title">What can I help with?</div>'
+            f'<div class="empty-sub">Running {esc(active)} locally on {esc(srv_short)}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
 
     for i, message in enumerate(st.session_state.messages):
         if message["role"] == "user":
@@ -1108,8 +1420,9 @@ with center:
         else:
             render_assistant(i, message["content"], message.get("model", active))
 
-# --- INPUT (mic and file uploads live inside the chat bar when Streamlit supports it) ---
-prompt = None
+
+# --- INPUT BAR ---
+prompt = voice_prompt
 uploads = []
 chat_params = inspect.signature(st.chat_input).parameters
 supports_audio_input = "accept_audio" in chat_params
@@ -1121,25 +1434,24 @@ if supports_audio_input:
 if supports_file_input:
     chat_kwargs.update(accept_file="multiple", file_type=UPLOAD_EXTS)
 
-if chat_kwargs:
-    submission = st.chat_input("Ask anything...", **chat_kwargs)
-    if submission:
-        if isinstance(submission, str):
-            prompt = submission
-        else:
-            prompt = field(submission, "text")
-            uploads = list(field(submission, "files") or [])
-            recording = field(submission, "audio")
-            if not prompt and recording is not None:
-                with st.spinner("Transcribing..."):
-                    prompt = transcribe(recording)
-                if not prompt:
-                    st.warning("I couldn't hear anything in that recording.")
-else:
-    prompt = st.chat_input("Ask anything...")
+if not prompt:
+    if chat_kwargs:
+        submission = st.chat_input("Ask anything...", **chat_kwargs)
+        if submission:
+            if isinstance(submission, str):
+                prompt = submission
+            else:
+                prompt = field(submission, "text")
+                uploads = list(field(submission, "files") or [])
+                recording = field(submission, "audio")
+                if not prompt and recording is not None:
+                    with st.spinner("Transcribing..."):
+                        prompt = transcribe(recording)
+                    if not prompt:
+                        st.warning("I couldn't hear anything in that recording.")
+    else:
+        prompt = st.chat_input("Ask anything...")
 
-# Older Streamlit: small popovers next to the chat bar
-# (run `pip install -U streamlit` to get the mic and paperclip inside the chat bar)
 if not supports_file_input:
     if "uploader_n" not in st.session_state:
         st.session_state.uploader_n = 0
@@ -1152,7 +1464,7 @@ if not supports_file_input:
         )
     uploads = list(fallback_files or [])
 
-if not supports_audio_input:
+if not supports_audio_input and not st.session_state.voice_mode:
     with st.popover("🎤"):
         recording = st.audio_input("Record a message", label_visibility="collapsed")
     if recording is not None:
@@ -1166,8 +1478,6 @@ if not supports_audio_input:
             else:
                 st.warning("I couldn't hear anything in that recording.")
 
-# --- SAVED CHAT LIST (sidebar) ---
-render_chat_list(chat_slot, "a")
 
 # --- CORE LOGIC ---
 if prompt or uploads:
@@ -1178,9 +1488,8 @@ if prompt or uploads:
         with center, st.spinner("Reading attachments..."):
             attachments, images, extra_text, upload_errors = process_uploads(uploads, num_ctx)
         if not supports_file_input:
-            st.session_state.uploader_n += 1  # clears the fallback uploader after sending
+            st.session_state.uploader_n += 1
 
-    # Nothing usable (every attachment failed and no text): show why and stop
     if not text and not attachments and not images:
         with center:
             for err in upload_errors:
@@ -1190,7 +1499,7 @@ if prompt or uploads:
     model_text = text or "Please take a look at what I attached."
     if extra_text:
         model_text = f"{model_text}\n\n{extra_text}"
-    vision_ok = has_vision(active) is not False
+    vision_ok = has_vision(active, ollama_server.current_url) is not False
     if images and not vision_ok:
         model_text += f"\n\n[{len(images)} image(s) were attached, but this model can't view images.]"
 
@@ -1209,7 +1518,7 @@ if prompt or uploads:
         if images and not vision_ok:
             st.warning(
                 f"{active} can't view images, so the photo was not sent. "
-                "Pick a vision model (for example llama3.2-vision, gemma3 or qwen2.5vl) from Manage models."
+                "Pick a vision model (for example llama3.2-vision, gemma3 or qwen2.5vl) from Manage Models."
             )
 
         arow = st.container(key=f"arow-{idx + 1}")
@@ -1220,7 +1529,6 @@ if prompt or uploads:
 
         full_response = ""
         try:
-            # Keep only one model in memory: two at once is what exhausts RAM and freezes the system
             unloaded, was_loaded = unload_other_models(active)
             if unloaded:
                 st.toast(f"Unloaded {', '.join(unloaded)} to free memory")
@@ -1242,8 +1550,16 @@ if prompt or uploads:
                     for kind, msg in notes:
                         getattr(st, kind)(msg)
 
-            chat_messages = [{"role": "system", "content": system_prompt}] + history
-            stream = ollama.chat(
+            effective_sys_prompt = system_prompt
+            if st.session_state.voice_mode:
+                effective_sys_prompt += (
+                    " You are currently in live Voice Mode. Keep your answers conversational, "
+                    "concise, and easy to follow when read aloud. Avoid heavy markdown tables or long raw URLs."
+                )
+
+            chat_messages = [{"role": "system", "content": effective_sys_prompt}] + history
+            client = get_ollama_client()
+            stream = client.chat(
                 model=active,
                 messages=chat_messages,
                 stream=True,
@@ -1251,7 +1567,7 @@ if prompt or uploads:
             )
             last_ui = 0.0
             for chunk in stream:
-                full_response += chunk['message']['content']
+                full_response += chunk["message"]["content"]
                 now = time.monotonic()
                 if now - last_ui >= STREAM_UI_INTERVAL:
                     response_placeholder.markdown(full_response + "▌")
@@ -1262,16 +1578,13 @@ if prompt or uploads:
             )
         except Exception as e:
             with arow:
-                st.error(f"Error connecting to Ollama: {e}")
+                st.error(f"Error connecting to Ollama ({ollama_server.current_url}): {e}")
                 if images:
                     st.caption("If this model can't handle images, pick a vision model such as llama3.2-vision or gemma3.")
 
-        # Save the conversation and refresh the sidebar list so the new chat shows up
         save_chat()
-        render_chat_list(chat_slot, "b")
 
-        # Speak the reply with no visible player
-        if tts_enabled and full_response:
+        if (tts_enabled or st.session_state.voice_mode) and full_response:
             with arow:
                 try:
                     with st.spinner("Generating voice..."):
