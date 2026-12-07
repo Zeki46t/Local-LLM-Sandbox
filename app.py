@@ -160,7 +160,7 @@ st.markdown(
     /* Slim Icon-Only Left Rail (68px) */
     [data-testid="stSidebar"] {
         background: var(--panel) !important; border-right: 1px solid var(--line) !important;
-        min-width: 136px !important; max-width: 136px !important; width: 136px !important;
+        min-width: 68px !important; max-width: 68px !important; width: 68px !important;
         overflow: visible !important; z-index: 1000010 !important;
     }
     [data-testid="stSidebar"] > div:first-child,
@@ -256,8 +256,11 @@ st.markdown(
         color: inherit !important;
     }
 
-    /* Hide ONLY the trailing dropdown chevron on popovers & selectboxes */
-    [data-testid="stPopover"] button > div > [data-testid="stIconMaterial"]:last-child,
+    /* Hide trailing dropdown chevrons on sidebar popovers & selectboxes */
+    [data-testid="stSidebar"] [data-testid="stPopover"] button svg,
+    [data-testid="stSidebar"] [data-testid="stPopover"] button [data-testid="stIconMaterial"] ~ [data-testid="stIconMaterial"],
+    [data-testid="stSidebar"] [data-testid="stPopover"] button > div > *:not(:first-child),
+    [data-testid="stPopover"] button > div > [data-testid="stIconMaterial"]:last-child:not(:first-child),
     [data-testid="stPopover"] button > div > svg:last-child,
     [data-baseweb="select"] svg,
     [data-baseweb="select"] [data-testid="stIconMaterial"],
@@ -266,6 +269,82 @@ st.markdown(
         width: 0 !important;
         height: 0 !important;
         opacity: 0 !important;
+    }
+
+    /* Generation Stats Hover Icon & Tooltip */
+    .gen-stats-bar {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        margin-top: 4px;
+        margin-bottom: 10px;
+    }
+    .gen-stats-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        cursor: default;
+    }
+    .gen-info-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        border: 1px solid var(--line2);
+        background: #141417;
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        line-height: 1;
+        transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .gen-stats-wrap:hover .gen-info-icon {
+        color: var(--accent);
+        border-color: var(--accent);
+        background: #1c1926;
+    }
+    .gen-stats-tooltip {
+        position: absolute;
+        left: 28px;
+        bottom: 50%;
+        transform: translateY(50%) translateX(-4px);
+        background: #18181d;
+        color: var(--text);
+        border: 1px solid #32323a;
+        border-radius: 10px;
+        padding: 9px 12px;
+        min-width: 210px;
+        font-family: var(--mono);
+        font-size: 0.7rem;
+        line-height: 1.5;
+        white-space: nowrap;
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s ease;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.7);
+        z-index: 1000040;
+    }
+    .gen-stats-wrap:hover .gen-stats-tooltip {
+        opacity: 1;
+        visibility: visible;
+        transform: translateY(50%) translateX(0);
+    }
+    .gen-stats-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        color: var(--muted);
+    }
+    .gen-stats-row b {
+        color: var(--text);
+        font-weight: 600;
+    }
+    .gen-stats-row.accent b {
+        color: var(--accent);
     }
 
     /* Active Voice Mode icon glow for Material Symbol */
@@ -810,10 +889,63 @@ def render_user(i, text, attachments=None, images=None):
                 st.image(img, width=240)
 
 
-def render_assistant(i, text, model):
+def extract_gen_stats(final_chunk, elapsed_sec, model_name):
+    """Extract token counts and timing metrics from Ollama's final stream chunk."""
+    eval_count = field(final_chunk, "eval_count") or 0
+    eval_dur_ns = field(final_chunk, "eval_duration") or 0
+    prompt_count = field(final_chunk, "prompt_eval_count") or 0
+    total_dur_ns = field(final_chunk, "total_duration") or 0
+    load_dur_ns = field(final_chunk, "load_duration") or 0
+
+    eval_sec = eval_dur_ns / 1e9 if eval_dur_ns else 0.0
+    total_sec = (total_dur_ns / 1e9) if total_dur_ns else elapsed_sec
+    load_sec = (load_dur_ns / 1e9) if load_dur_ns else 0.0
+    tok_per_sec = (eval_count / eval_sec) if (eval_count and eval_sec > 0) else 0.0
+
+    return {
+        "model": model_name,
+        "tok_per_sec": round(tok_per_sec, 1),
+        "eval_count": int(eval_count),
+        "prompt_count": int(prompt_count),
+        "load_sec": round(load_sec, 2),
+        "total_sec": round(total_sec, 2),
+    }
+
+
+def render_stats_badge(stats):
+    """Return HTML for the hoverable (i) generation stats icon."""
+    if not stats:
+        return ""
+    rows = []
+    if stats.get("tok_per_sec"):
+        rows.append(f'<div class="gen-stats-row accent"><span>SPEED</span><b>{stats["tok_per_sec"]:.1f} tok/s</b></div>')
+    if stats.get("eval_count"):
+        rows.append(f'<div class="gen-stats-row"><span>OUTPUT</span><b>{stats["eval_count"]:,} tokens</b></div>')
+    if stats.get("prompt_count"):
+        rows.append(f'<div class="gen-stats-row"><span>PROMPT</span><b>{stats["prompt_count"]:,} tokens</b></div>')
+    if stats.get("load_sec"):
+        rows.append(f'<div class="gen-stats-row"><span>LOAD</span><b>{stats["load_sec"]:.2f}s</b></div>')
+    if stats.get("total_sec") is not None:
+        rows.append(f'<div class="gen-stats-row"><span>TOTAL</span><b>{stats["total_sec"]:.2f}s</b></div>')
+    if not rows:
+        return ""
+    return (
+        '<div class="gen-stats-bar">'
+        '<div class="gen-stats-wrap">'
+        '<span class="gen-info-icon" aria-label="Generation stats">i</span>'
+        f'<div class="gen-stats-tooltip">{"".join(rows)}</div>'
+        '</div>'
+        '</div>'
+    )
+
+
+def render_assistant(i, text, model, stats=None):
     with st.container(key=f"arow-{i}"):
         st.markdown(f'<div class="lbl-ai">{model_label(model)}</div>', unsafe_allow_html=True)
         st.markdown(text)
+        badge_html = render_stats_badge(stats)
+        if badge_html:
+            st.markdown(badge_html, unsafe_allow_html=True)
 
 
 def normalize_model_name(name):
@@ -1418,7 +1550,7 @@ with center:
         if message["role"] == "user":
             render_user(i, message["content"], message.get("attachments"), message.get("images"))
         else:
-            render_assistant(i, message["content"], message.get("model", active))
+            render_assistant(i, message["content"], message.get("model", active), message.get("stats"))
 
 
 # --- INPUT BAR ---
@@ -1526,6 +1658,7 @@ if prompt or uploads:
             st.markdown(f'<div class="lbl-ai">{model_label(active)}</div>', unsafe_allow_html=True)
             note_slot = st.empty()
             response_placeholder = st.empty()
+            stats_placeholder = st.empty()
 
         full_response = ""
         try:
@@ -1559,6 +1692,7 @@ if prompt or uploads:
 
             chat_messages = [{"role": "system", "content": effective_sys_prompt}] + history
             client = get_ollama_client()
+            gen_start = time.monotonic()
             stream = client.chat(
                 model=active,
                 messages=chat_messages,
@@ -1566,15 +1700,32 @@ if prompt or uploads:
                 options={"num_ctx": num_ctx, "num_thread": num_threads},
             )
             last_ui = 0.0
+            final_chunk = None
             for chunk in stream:
-                full_response += chunk["message"]["content"]
+                final_chunk = chunk
+                msg_obj = field(chunk, "message")
+                piece = field(msg_obj, "content") if msg_obj else ""
+                if piece:
+                    full_response += piece
                 now = time.monotonic()
                 if now - last_ui >= STREAM_UI_INTERVAL:
                     response_placeholder.markdown(full_response + "▌")
                     last_ui = now
+
+            elapsed_sec = time.monotonic() - gen_start
             response_placeholder.markdown(full_response)
+            gen_stats = extract_gen_stats(final_chunk, elapsed_sec, active)
+            badge_html = render_stats_badge(gen_stats)
+            if badge_html:
+                stats_placeholder.markdown(badge_html, unsafe_allow_html=True)
+
             st.session_state.messages.append(
-                {"role": "assistant", "content": full_response, "model": active}
+                {
+                    "role": "assistant",
+                    "content": full_response,
+                    "model": active,
+                    "stats": gen_stats,
+                }
             )
         except Exception as e:
             with arow:
