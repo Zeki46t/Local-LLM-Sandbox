@@ -271,13 +271,133 @@ st.markdown(
         opacity: 0 !important;
     }
 
+    /* Assistant Footer Action Row (Stats + Read Aloud Icon Side-by-Side) */
+    [class*="st-key-aactions-"],
+    [class*="st-key-aactions-"] > div,
+    [class*="st-key-aactions-"] [data-testid="stVerticalBlock"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+        gap: 8px !important;
+        width: fit-content !important;
+        height: 20px !important;
+        min-height: 20px !important;
+        max-height: 20px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    [class*="st-key-aactions-"] {
+        margin-top: 4px !important;
+        margin-bottom: 10px !important;
+    }
+    [class*="st-key-aactions-"] [data-testid="stElementContainer"],
+    [class*="st-key-btn_tts_"],
+    [class*="st-key-btn_tts_"] > div {
+        width: 20px !important;
+        min-width: 20px !important;
+        max-width: 20px !important;
+        height: 20px !important;
+        min-height: 20px !important;
+        max-height: 20px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        flex: 0 0 20px !important;
+    }
+    [class*="st-key-btn_tts_"] button,
+    [class*="st-key-btn_tts_"] button[kind="secondary"] {
+        width: 20px !important;
+        min-width: 20px !important;
+        max-width: 20px !important;
+        height: 20px !important;
+        min-height: 20px !important;
+        max-height: 20px !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        border-radius: 50% !important;
+        border: 1px solid var(--line2) !important;
+        background: #141417 !important;
+        color: var(--muted) !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        line-height: 1 !important;
+        box-sizing: border-box !important;
+        overflow: hidden !important;
+        transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+    }
+    [class*="st-key-btn_tts_"] button > div,
+    [class*="st-key-btn_tts_"] button span {
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        width: 20px !important;
+        height: 20px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        gap: 0 !important;
+        line-height: 1 !important;
+    }
+    [class*="st-key-btn_tts_"] button [data-testid="stIconMaterial"] {
+        font-size: 12px !important;
+        width: 12px !important;
+        height: 12px !important;
+        line-height: 12px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        color: inherit !important;
+    }
+    [class*="st-key-btn_tts_"] button:hover {
+        color: var(--accent) !important;
+        border-color: var(--accent) !important;
+        background: #1c1926 !important;
+    }
+    
+        [class*="st-key-btn_tts_"] button:hover {
+        color: var(--accent) !important;
+        border-color: var(--accent) !important;
+        background: #1c1926 !important;
+    }
+
+        /* Line up the (i) stats badge with the read-aloud button */
+    [class*="st-key-aactions-"] [data-testid="stVerticalBlock"],
+    [class*="st-key-aactions-"] > div {
+        align-items: center !important;
+    }
+    [class*="st-key-aactions-"] [data-testid="stElementContainer"] {
+        align-self: center !important;
+    }
+    [class*="st-key-aactions-"] [data-testid="stMarkdownContainer"],
+    [class*="st-key-aactions-"] [data-testid="stMarkdownContainer"] > div {
+        display: flex !important;
+        align-items: center !important;
+        height: 20px !important;
+        min-height: 20px !important;
+        max-height: 20px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        line-height: 1 !important;
+    }
+    [class*="st-key-aactions-"] [data-testid="stMarkdownContainer"] p {
+        margin: 0 !important;
+        line-height: 1 !important;
+    }
+    .gen-stats-bar,
+    .gen-stats-wrap {
+        height: 20px;
+        line-height: 1;
+    }
+    
     /* Generation Stats Hover Icon & Tooltip */
     .gen-stats-bar {
-        display: flex;
+        display: inline-flex;
         align-items: center;
-        justify-content: flex-start;
-        margin-top: 4px;
-        margin-bottom: 10px;
+        margin: 0;
     }
     .gen-stats-wrap {
         position: relative;
@@ -507,6 +627,20 @@ st.markdown(
     [data-testid="stChatInput"] {background: #141416; border: 1px solid var(--line2); border-radius: 14px;}
     [data-testid="stChatInput"] textarea {color: var(--text);}
     [data-testid="stChatInputSubmitButton"] {background: var(--text); color: var(--bg); border-radius: 8px;}
+    
+    [class*="st-key-tts_play_"] button {
+    padding: 3px 10px !important;
+    min-height: 28px !important;
+    font-size: 0.74rem !important;
+    border-radius: 8px !important;
+    background: #141417 !important;
+    border: 1px solid var(--line2) !important;
+    color: var(--muted) !important;
+}
+[class*="st-key-tts_play_"] button:hover {
+    color: var(--accent) !important;
+    border-color: var(--accent) !important;
+}
     </style>
     """,
     unsafe_allow_html=True,
@@ -939,13 +1073,41 @@ def render_stats_badge(stats):
     )
 
 
-def render_assistant(i, text, model, stats=None):
+def render_assistant(i, text, model, stats=None, voice="af_heart"):
     with st.container(key=f"arow-{i}"):
         st.markdown(f'<div class="lbl-ai">{model_label(model)}</div>', unsafe_allow_html=True)
         st.markdown(text)
         badge_html = render_stats_badge(stats)
-        if badge_html:
-            st.markdown(badge_html, unsafe_allow_html=True)
+        has_text = bool(text.strip())
+
+        if badge_html or has_text:
+            play_clicked = False
+            with st.container(key=f"aactions-{i}"):
+                if badge_html:
+                    st.markdown(badge_html, unsafe_allow_html=True)
+                if has_text:
+                    play_clicked = st.button(
+                        "",
+                        icon=":material/volume_up:",
+                        key=f"btn_tts_{i}",
+                        help="Read aloud",
+                    )
+
+            if play_clicked:
+                cache_key = f"{i}:{voice}:{hash(text)}"
+                wav_bytes = st.session_state.msg_wavs.get(cache_key)
+                if not wav_bytes:
+                    try:
+                        with st.spinner("Generating audio..."):
+                            wav_bytes = synthesize(text, voice)
+                        if wav_bytes:
+                            st.session_state.msg_wavs[cache_key] = wav_bytes
+                    except ImportError:
+                        st.warning("Voice is off because Kokoro isn't installed.")
+                    except Exception as e:
+                        st.warning(f"Couldn't generate voice: {e}")
+                if wav_bytes:
+                    play_hidden(wav_bytes)
 
 
 def normalize_model_name(name):
@@ -1150,7 +1312,7 @@ def save_chat():
 def new_chat():
     st.session_state.messages = []
     st.session_state.chat_id = None
-    st.session_state.last_wav = None
+    st.session_state.msg_wavs = {}
 
 
 def open_chat(cid):
@@ -1160,7 +1322,7 @@ def open_chat(cid):
         data = json.loads((CHAT_DIR / f"{cid}.json").read_text(encoding="utf-8"))
         st.session_state.messages = messages_from_json(data["messages"])
         st.session_state.chat_id = cid
-        st.session_state.last_wav = None
+        st.session_state.msg_wavs = {}
         if data.get("model"):
             st.session_state.selected_model = data["model"]
     except Exception as e:
@@ -1210,8 +1372,8 @@ if "last_audio_id" not in st.session_state:
     st.session_state.last_audio_id = None
 if "last_voice_mode_id" not in st.session_state:
     st.session_state.last_voice_mode_id = None
-if "last_wav" not in st.session_state:
-    st.session_state.last_wav = None
+if "msg_wavs" not in st.session_state:
+    st.session_state.msg_wavs = {}
 if "voice_mode" not in st.session_state:
     st.session_state.voice_mode = False
 
@@ -1387,10 +1549,11 @@ with st.sidebar:
             else:
                 chat_ids = [None] + [cid for cid, _ in items]
                 meta_map = {cid: meta for cid, meta in items}
-                current_idx = (
-                    chat_ids.index(st.session_state.chat_id)
+
+                st.session_state.rail_chat_drop = (
+                    st.session_state.chat_id
                     if st.session_state.chat_id in chat_ids
-                    else 0
+                    else None
                 )
 
                 def fmt_chat(cid):
@@ -1401,20 +1564,22 @@ with st.sidebar:
                     title = m.get("title", "Untitled")
                     return f"{title} ({when})" if when else title
 
+                def on_chat_dropdown_change():
+                    picked = st.session_state.rail_chat_drop
+                    if picked != st.session_state.chat_id:
+                        if picked is None:
+                            new_chat()
+                        else:
+                            open_chat(picked)
+
                 picked_chat = st.selectbox(
                     "Select conversation",
                     options=chat_ids,
-                    index=current_idx,
                     format_func=fmt_chat,
                     key="rail_chat_drop",
                     label_visibility="collapsed",
+                    on_change=on_chat_dropdown_change,
                 )
-                if picked_chat != st.session_state.chat_id:
-                    if picked_chat is None:
-                        new_chat()
-                    else:
-                        open_chat(picked_chat)
-                    st.rerun()
 
                 if picked_chat is not None:
                     st.button(
@@ -1462,10 +1627,7 @@ with st.container(key="top_dots_menu"):
             "🎙️ Hands-Free Voice Mode",
             key="voice_mode",
         )
-        tts_enabled = st.toggle("🔊 Speak replies aloud", value=True, key="tts_toggle")
         tts_voice = st.selectbox("Voice profile", options=TTS_VOICES, index=0)
-        if st.button("🔁 Replay last reply", disabled=not st.session_state.last_wav):
-            play_hidden(st.session_state.last_wav)
 
         st.divider()
         st.markdown('<div class="pop-title">Model Specs</div>', unsafe_allow_html=True)
@@ -1550,7 +1712,13 @@ with center:
         if message["role"] == "user":
             render_user(i, message["content"], message.get("attachments"), message.get("images"))
         else:
-            render_assistant(i, message["content"], message.get("model", active), message.get("stats"))
+            render_assistant(
+                i,
+                message["content"],
+                message.get("model", active),
+                message.get("stats"),
+                voice=tts_voice,
+            )
 
 
 # --- INPUT BAR ---
@@ -1734,16 +1902,4 @@ if prompt or uploads:
                     st.caption("If this model can't handle images, pick a vision model such as llama3.2-vision or gemma3.")
 
         save_chat()
-
-        if (tts_enabled or st.session_state.voice_mode) and full_response:
-            with arow:
-                try:
-                    with st.spinner("Generating voice..."):
-                        wav_bytes = synthesize(full_response, tts_voice)
-                    if wav_bytes:
-                        st.session_state.last_wav = wav_bytes
-                        play_hidden(wav_bytes)
-                except ImportError:
-                    st.warning("Voice is off because Kokoro isn't installed.")
-                except Exception as e:
-                    st.warning(f"Couldn't generate voice: {e}")
+        st.rerun()
