@@ -23,6 +23,11 @@ import streamlit as st
 import streamlit.components.v1 as components
 from faster_whisper import WhisperModel
 
+import extras  # note taker, agent harness and streaming voice queue (extras.py)
+
+# Hands-free listener: the browser finds the end of each utterance, Whisper transcribes it locally
+vad_listener = components.declare_component("sandbox_vad", path=str(Path(__file__).parent / "vad_component"))
+
 try:  # lets the background voice loader use Streamlit's cache without warnings
     from streamlit.runtime.scriptrunner import add_script_run_ctx
 except Exception:
@@ -492,6 +497,7 @@ st.markdown(
     .st-key-rail_chats::after { content: "Saved chats"; }
     .st-key-rail_voice::after, .st-key-rail_voice_active::after { content: "Toggle Voice Mode"; }
     .st-key-rail_stop::after { content: "Stop app"; }
+    .st-key-rail_notes::after { content: "Note taker"; }
 
     /* Bottom status dot & stop icon pinned on rail */
     .st-key-railfoot {
@@ -1354,6 +1360,93 @@ def toggle_voice_mode():
     st.session_state.voice_mode = not st.session_state.voice_mode
 
 
+@st.cache_resource
+def note_holder():
+    """Keeps the running recorder alive across Streamlit reruns."""
+    return {"recorder": None}
+
+
+def speak_text_now(text, voice):
+    """Synthesize one sentence and queue it for playback in the browser."""
+    try:
+        wav_bytes = synthesize(text, voice)
+    except ImportError:
+        st.warning("Voice is off because Kokoro isn't installed.")
+        return
+    except Exception as e:
+        st.warning(f"Couldn't generate voice: {e}")
+        return
+    if wav_bytes:
+        components.html(extras.queue_html(wav_bytes=wav_bytes), height=0)
+
+
+def render_notes_panel(model_name):
+    holder = note_holder()
+    rec = holder["recorder"]
+    st.markdown('<div class="pop-title">Note Taker</div>', unsafe_allow_html=True)
+    st.caption("Records your microphone and system audio, then writes notes with your local model. Nothing leaves this computer.")
+
+    if rec is not None and rec.running:
+        secs = int(rec.elapsed())
+        st.markdown(f"**● Recording** · {secs // 60:02d}:{secs % 60:02d}")
+        live = rec.transcript_text() or "Listening… the transcript updates every 30 seconds."
+        st.markdown(live.replace("\n", "  \n"))
+        if rec.error:
+            st.caption(f"Transcription warning: {rec.error}")
+        c1, c2 = st.columns(2)
+        if c1.button("Refresh", key="note_refresh"):
+            st.rerun()
+        if c2.button("Stop", icon=":material/stop:", key="note_stop"):
+            rec.stop()
+            st.session_state.pending_note = rec.to_dict()
+            holder["recorder"] = None
+            st.rerun()
+        return
+
+    pending = st.session_state.get("pending_note")
+    if pending:
+        st.markdown("**Recording finished.**")
+        title = st.text_input("Title", value=f"Meeting {datetime.now():%b %d %H:%M}", key="note_title")
+        if st.button("Write notes", icon=":material/auto_awesome:", key="note_write"):
+            with st.spinner("Writing notes..."):
+                try:
+                    notes_md = extras.generate_notes(
+                        get_ollama_client(), model_name,
+                        pending["transcript"] or "(no speech was detected)", 8192,
+                    )
+                except Exception as e:
+                    st.error(f"Couldn't write notes: {e}")
+                    notes_md = None
+            if notes_md is not None:
+                extras.save_note(title, notes_md, pending["transcript"], pending["seconds"])
+                st.session_state.pending_note = None
+                st.session_state.flash = "Notes saved"
+                st.rerun()
+        if st.button("Discard", key="note_discard"):
+            st.session_state.pending_note = None
+            st.rerun()
+    elif st.button("Start recording", icon=":material/fiber_manual_record:", key="note_start"):
+        try:
+            rec = extras.NoteRecorder(extras.make_transcriber(load_whisper()))
+            rec.start()
+            holder["recorder"] = rec
+            st.rerun()
+        except Exception as e:
+            st.error(str(e))
+
+    st.divider()
+    st.markdown('<div class="pop-title">Saved Notes</div>', unsafe_allow_html=True)
+    saved = extras.list_notes()[:20]
+    if not saved:
+        st.caption("Finished meetings appear here.")
+    for n in saved:
+        with st.expander(f"{n.get('title', 'Untitled')} · {n.get('created', '')[:16].replace('T', ' ')}"):
+            st.markdown(n.get("notes") or "_No notes._")
+            st.markdown("**Transcript**")
+            st.markdown((n.get("transcript") or "_empty_").replace("\n", "  \n"))
+            st.button("Delete note", key=f"del_{n['id']}", on_click=extras.delete_note, args=(n["id"],))
+
+
 # Start loading the voice models in the background
 start_voice_preload()
 
@@ -1590,6 +1683,11 @@ with st.sidebar:
                         args=(picked_chat,),
                     )
 
+    # 5b. Note Taker (records mic + system audio, writes notes)
+    with st.container(key="rail_notes"):
+        with st.popover("", icon=":material/edit_note:"):
+            render_notes_panel(active)
+
     # 6. Voice Mode Toggle Icon
     voice_key = "rail_voice_active" if st.session_state.voice_mode else "rail_voice"
     with st.container(key=voice_key):
@@ -1628,6 +1726,23 @@ with st.container(key="top_dots_menu"):
             key="voice_mode",
         )
         tts_voice = st.selectbox("Voice profile", options=TTS_VOICES, index=0)
+        st.caption("Use headphones so the mic doesn't hear the speakers and interrupt the voice.")
+
+        st.divider()
+        st.markdown('<div class="pop-title">Agent Harness</div>', unsafe_allow_html=True)
+        st.toggle(
+            "🛠️ Let the model use tools",
+            key="harness_on",
+            help="Read files and list folders. Works with tool-capable models such as Hermes, Qwen or Llama 3.1+.",
+        )
+        st.toggle(
+            "⚠️ Allow shell commands",
+            key="harness_shell",
+            disabled=not st.session_state.get("harness_on", False),
+            help="The model can run bash commands on this computer. Only turn this on for prompts you trust.",
+        )
+        if st.session_state.get("harness_on") and not extras.model_has_tools(get_ollama_client(), active):
+            st.caption(f"{active} doesn't report tool support, so replies will be normal chat.")
 
         st.divider()
         st.markdown('<div class="pop-title">Model Specs</div>', unsafe_allow_html=True)
@@ -1682,22 +1797,26 @@ with center:
         st.markdown(
             '<div class="voice-hub">'
             '<div class="voice-badge">● HANDS-FREE VOICE ACTIVE</div>'
-            '<div class="voice-hub-title">Tap the microphone to speak</div>'
+            '<div class="voice-hub-title">Just talk</div>'
             f'<div class="voice-hub-sub">Speaking with <b>{esc(active)}</b> ({esc(tts_voice)}). Responses play back automatically.</div>'
             '</div>',
             unsafe_allow_html=True,
         )
-        vm_rec = st.audio_input("Record voice prompt", label_visibility="collapsed", key="voice_mode_mic")
-        if vm_rec is not None:
-            vm_id = hash(vm_rec.getvalue())
-            if vm_id != st.session_state.last_voice_mode_id:
-                st.session_state.last_voice_mode_id = vm_id
-                with st.spinner("Listening & transcribing..."):
-                    spoken = transcribe(vm_rec)
-                if spoken:
-                    voice_prompt = spoken
-                else:
-                    st.warning("Couldn't catch that—try speaking a bit closer to the mic.")
+        utterance = vad_listener(
+            active=True,
+            ack=st.session_state.get("vad_ack"),
+            key="vad_turn",
+            default=None,
+        )
+        if utterance and utterance.get("id") != st.session_state.get("last_vad_id"):
+            st.session_state.last_vad_id = utterance["id"]
+            st.session_state.vad_ack = utterance["id"]  # tells the browser we took it, so it listens again
+            with st.spinner("Transcribing..."):
+                spoken = transcribe_bytes(base64.b64decode(utterance["wav"]))
+            if spoken:
+                voice_prompt = spoken
+            else:
+                st.rerun()  # nothing usable: rerun so the browser starts listening again
 
     if not st.session_state.messages and not st.session_state.voice_mode:
         st.markdown(
@@ -1861,31 +1980,62 @@ if prompt or uploads:
             chat_messages = [{"role": "system", "content": effective_sys_prompt}] + history
             client = get_ollama_client()
             gen_start = time.monotonic()
-            stream = client.chat(
-                model=active,
-                messages=chat_messages,
-                stream=True,
-                options={"num_ctx": num_ctx, "num_thread": num_threads},
-            )
-            last_ui = 0.0
-            final_chunk = None
-            for chunk in stream:
-                final_chunk = chunk
-                msg_obj = field(chunk, "message")
-                piece = field(msg_obj, "content") if msg_obj else ""
-                if piece:
-                    full_response += piece
-                now = time.monotonic()
-                if now - last_ui >= STREAM_UI_INTERVAL:
-                    response_placeholder.markdown(full_response + "▌")
-                    last_ui = now
+            voice_on = bool(st.session_state.voice_mode)
+            use_harness = bool(st.session_state.get("harness_on")) and extras.model_has_tools(client, active)
 
-            elapsed_sec = time.monotonic() - gen_start
-            response_placeholder.markdown(full_response)
-            gen_stats = extract_gen_stats(final_chunk, elapsed_sec, active)
-            badge_html = render_stats_badge(gen_stats)
-            if badge_html:
-                stats_placeholder.markdown(badge_html, unsafe_allow_html=True)
+            if use_harness:
+                # Tool loop: the model may read files or run commands before it answers
+                with arow:
+                    tool_status = st.status("Working with tools…", expanded=True)
+
+                def on_step(kind, text):
+                    tool_status.write(f"🔧 {text}")
+
+                full_response = extras.run_agent(
+                    client, active, chat_messages,
+                    allow_shell=bool(st.session_state.get("harness_shell")),
+                    num_ctx=num_ctx, on_step=on_step,
+                )
+                tool_status.update(label="Used tools", state="complete", expanded=False)
+                response_placeholder.markdown(full_response)
+                gen_stats = None
+                if voice_on and full_response.strip():
+                    speak_text_now(full_response, tts_voice)
+            else:
+                stream = client.chat(
+                    model=active,
+                    messages=chat_messages,
+                    stream=True,
+                    options={"num_ctx": num_ctx, "num_thread": num_threads},
+                )
+                last_ui = 0.0
+                final_chunk = None
+                pending_speech = ""
+                for chunk in stream:
+                    final_chunk = chunk
+                    msg_obj = field(chunk, "message")
+                    piece = field(msg_obj, "content") if msg_obj else ""
+                    if piece:
+                        full_response += piece
+                        if voice_on:
+                            # Speak each finished sentence while the rest is still generating
+                            pending_speech += piece
+                            ready, pending_speech = extras.split_speakable(pending_speech)
+                            for sentence in ready:
+                                speak_text_now(sentence, tts_voice)
+                    now = time.monotonic()
+                    if now - last_ui >= STREAM_UI_INTERVAL:
+                        response_placeholder.markdown(full_response + "▌")
+                        last_ui = now
+                if voice_on and pending_speech.strip():
+                    speak_text_now(pending_speech, tts_voice)
+
+                elapsed_sec = time.monotonic() - gen_start
+                response_placeholder.markdown(full_response)
+                gen_stats = extract_gen_stats(final_chunk, elapsed_sec, active)
+                badge_html = render_stats_badge(gen_stats)
+                if badge_html:
+                    stats_placeholder.markdown(badge_html, unsafe_allow_html=True)
 
             st.session_state.messages.append(
                 {

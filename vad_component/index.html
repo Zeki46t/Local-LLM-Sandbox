@@ -1,0 +1,156 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; font: 13px system-ui, -apple-system, sans-serif; color: #a1a1aa; }
+  #row { display: flex; align-items: center; gap: 10px; padding: 6px 2px; }
+  #orb { width: 14px; height: 14px; border-radius: 50%; background: #3f3f46; transition: background .2s, box-shadow .2s; }
+  #orb.listening { background: #a78bfa; box-shadow: 0 0 10px rgba(167,139,250,.7); }
+  #orb.hearing   { background: #4ade80; box-shadow: 0 0 12px rgba(74,222,128,.8); }
+  #orb.thinking  { background: #facc15; box-shadow: 0 0 10px rgba(250,204,21,.6); }
+  #orb.speaking  { background: #60a5fa; box-shadow: 0 0 12px rgba(96,165,250,.8); }
+</style>
+</head>
+<body>
+<div id="row"><div id="orb"></div><div id="state">Starting…</div></div>
+<script>
+// Hands-free turn detection, all in the browser. Python does the transcription (faster-whisper).
+const SILENCE_MS = 800;      // silence that ends an utterance
+const MIN_SPEECH_MS = 350;   // shorter blips are treated as noise
+const MAX_UTTERANCE_MS = 30000;
+const THRESHOLD = 0.02;      // RMS level that counts as speech
+
+let active = false, stream = null, ctx = null, proc = null;
+let recording = false, chunks = [], speechMs = 0, silentMs = 0, uttMs = 0;
+let pendingId = null;        // sent to Python, waiting until it has taken the utterance
+let starting = false, denied = false;  // avoid re-prompting for the microphone on every rerun
+let lastState = "";
+
+function send(value) {
+  window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setComponentValue", value: value, dataType: "json" }, "*");
+}
+function setFrame() {
+  window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: 34 }, "*");
+}
+function playing() {
+  try { return !!(window.parent.__sbIsPlaying && window.parent.__sbIsPlaying()); } catch (e) { return false; }
+}
+
+function encodeWav(parts, rate) {
+  let n = 0;
+  parts.forEach(p => n += p.length);
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, n * 2, true);
+  let off = 44;
+  parts.forEach(p => {
+    for (let i = 0; i < p.length; i++) {
+      const s = Math.max(-1, Math.min(1, p[i]));
+      v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+  });
+  return buf;
+}
+
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+}
+
+function reset() {
+  recording = false; chunks = []; speechMs = 0; silentMs = 0; uttMs = 0;
+}
+
+function finish() {
+  if (speechMs >= MIN_SPEECH_MS) {
+    const id = Date.now();
+    pendingId = id;
+    send({ id: id, wav: toBase64(encodeWav(chunks, ctx.sampleRate)) });
+  }
+  reset();
+}
+
+function onBlock(e) {
+  if (pendingId !== null || playing()) { reset(); return; }  // busy answering, or our own voice is playing
+  const data = e.inputBuffer.getChannelData(0);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+  const rms = Math.sqrt(sum / data.length);
+  const ms = data.length / ctx.sampleRate * 1000;
+
+  if (rms > THRESHOLD) {
+    if (!recording) { recording = true; chunks = []; }
+    speechMs += ms; silentMs = 0;
+    chunks.push(new Float32Array(data));
+    uttMs += ms;
+  } else if (recording) {
+    silentMs += ms;
+    chunks.push(new Float32Array(data));
+    uttMs += ms;
+    if (silentMs >= SILENCE_MS || uttMs >= MAX_UTTERANCE_MS) finish();
+  }
+}
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  const mute = ctx.createGain();
+  mute.gain.value = 0;
+  src.connect(proc);
+  proc.connect(mute);
+  mute.connect(ctx.destination);
+  proc.onaudioprocess = onBlock;
+}
+
+function stop() {
+  if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
+  if (ctx) { ctx.close(); ctx = null; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  reset();
+}
+
+function status() {
+  const orb = document.getElementById("orb"), label = document.getElementById("state");
+  let cls, text;
+  if (!active) { cls = ""; text = "Voice off"; }
+  else if (!stream) { cls = ""; text = "Microphone blocked. Allow it for this site."; }
+  else if (pendingId !== null) { cls = "thinking"; text = "Thinking…"; }
+  else if (playing()) { cls = "speaking"; text = "Speaking… (start talking to interrupt)"; }
+  else if (recording) { cls = "hearing"; text = "Hearing you…"; }
+  else { cls = "listening"; text = "Listening…"; }
+  orb.className = cls;
+  if (text !== lastState) { label.textContent = text; lastState = text; }
+}
+
+window.addEventListener("message", (ev) => {
+  const d = ev.data;
+  if (!d || d.type !== "streamlit:render") return;
+  const a = d.args || {};
+  // Python has taken our utterance and rerun the app; we may listen again
+  if (a.ack !== undefined && a.ack !== null && a.ack === pendingId) { pendingId = null; }
+  active = !!a.active;
+  if (active && !stream && !starting && !denied) {
+    starting = true;
+    start().catch(() => { denied = true; }).finally(() => { starting = false; });
+  }
+  if (!active && stream) { stop(); }
+  setFrame();
+});
+
+window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:componentReady", apiVersion: 1 }, "*");
+setFrame();
+setInterval(status, 150);
+</script>
+</body>
+</html>
